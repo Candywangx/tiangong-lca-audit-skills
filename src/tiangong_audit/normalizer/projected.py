@@ -176,9 +176,18 @@ def _normalize_projected(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _classifications(value: Any) -> list[dict[str, str]]:
-    classes = _get_path(value, "classificationInformation", "classification", "class")
-    if classes is None:
-        classes = _get_path(value, "classificationInformation", "classification", "common:class")
+    # Product flows/processes use classification/class (with or without the
+    # ILCD common: prefix); elementary flows use elementaryFlowCategorization.
+    classes = None
+    for path in (
+        ("classificationInformation", "classification", "class"),
+        ("classificationInformation", "classification", "common:class"),
+        ("classificationInformation", "common:classification", "common:class"),
+        ("classificationInformation", "common:elementaryFlowCategorization", "common:category"),
+    ):
+        classes = _get_path(value, *path)
+        if classes is not None:
+            break
     result: list[dict[str, str]] = []
     for item in _items(classes):
         if isinstance(item, dict):
@@ -270,10 +279,28 @@ def _flow_binding(reference: dict[str, Any], flow_dataset: dict[str, Any]) -> di
     }
 
 
-def _normalize_raw_exchange(row: dict[str, Any], reference_pointer: str) -> dict[str, Any]:
+def _normalize_raw_exchange(
+    row: dict[str, Any],
+    reference_pointer: str,
+    linked_flows: dict[tuple[str, str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     direction = str(row.get("exchangeDirection") or row.get("direction") or "").lower()
     reference = row.get("referenceToFlowDataSet") or {}
     flow_dataset = row.get("flowDataSet") or {}
+    flow_lookup = None
+    if not flow_dataset and linked_flows is not None:
+        # Exact-version flow fetched by the audit tool; the binding check below
+        # still verifies its UUID/version against this exchange reference.
+        key = (
+            str(reference.get("@refObjectId") or reference.get("refObjectId")
+                or reference.get("uuid") or reference.get("@uuid") or ""),
+            str(reference.get("@version") or reference.get("version") or ""),
+        )
+        entry = linked_flows.get(key)
+        if entry is not None:
+            flow_lookup = {k: v for k, v in entry.items() if k != "flow_dataset"}
+            if entry.get("status") == "fetched":
+                flow_dataset = entry.get("flow_dataset") or {}
     flow_binding = _flow_binding(reference, flow_dataset)
     if flow_binding["status"] not in {"matched", "legacy"}:
         flow_dataset = {}
@@ -335,10 +362,14 @@ def _normalize_raw_exchange(row: dict[str, Any], reference_pointer: str) -> dict
         "reference_unit": reference_unit,
         "source": deepcopy(row.get("dataSource") or []),
         "raw": deepcopy(row),
+        **({"flow_lookup": flow_lookup} if flow_lookup is not None else {}),
     }
 
 
-def _normalize_raw_tidas(payload: dict[str, Any]) -> dict[str, Any]:
+def _normalize_raw_tidas(
+    payload: dict[str, Any],
+    linked_flows: dict[tuple[str, str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     process = payload.get("processDataSet") or payload
     process_information = process.get("processInformation", {})
     data_set_information = process_information.get("dataSetInformation", {})
@@ -357,7 +388,7 @@ def _normalize_raw_tidas(payload: dict[str, Any]) -> dict[str, Any]:
     exchanges: list[dict[str, Any]] = []
     for row in _items(_get_path(process, "exchanges", "exchange")):
         if isinstance(row, dict):
-            exchanges.append(_normalize_raw_exchange(row, reference_pointer))
+            exchanges.append(_normalize_raw_exchange(row, reference_pointer, linked_flows))
 
     inputs = [item for item in exchanges if item["direction"] == "input"]
     outputs = [item for item in exchanges if item["direction"] == "output"]
@@ -446,13 +477,23 @@ def _normalize_raw_tidas(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def normalize_dataset(payload: dict[str, Any]) -> dict[str, Any]:
+def normalize_dataset(
+    payload: dict[str, Any],
+    *,
+    linked_flows: dict[tuple[str, str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Normalize one process input.
+
+    ``linked_flows`` maps exchange (flow UUID, version) to the audit tool's
+    exact-version lookup result; it only applies to raw TIDAS exchanges that do
+    not embed their own flow dataset.
+    """
     if payload.get("schema_version") == NORMALIZED_SCHEMA:
         return deepcopy(payload)
     if isinstance(payload.get("categories"), list):
         return _normalize_projected(payload)
     if isinstance(payload.get("processDataSet"), dict):
-        return _normalize_raw_tidas(payload)
+        return _normalize_raw_tidas(payload, linked_flows)
     raise ValueError(
         "Unsupported input JSON. Expected a projected Tiangong dataset with categories[] "
         f", raw processDataSet, or normalized schema {NORMALIZED_SCHEMA}."

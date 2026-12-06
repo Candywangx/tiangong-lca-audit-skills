@@ -211,9 +211,25 @@ def _check_reference_flow(dataset: dict[str, Any]) -> list[dict[str, str]]:
     return findings
 
 
+def _flow_lookup_status(exchange: dict[str, Any]) -> str:
+    return str((exchange.get("flow_lookup") or {}).get("status") or "")
+
+
+def _auditor_side(finding: dict[str, Any], suggestion: str) -> dict[str, Any]:
+    """The audit tool failed to obtain evidence: not a submitter action."""
+    finding["suggestion"] = suggestion
+    finding["platform_actionable"] = False
+    return finding
+
+
 def _check_exchange_metadata(dataset: dict[str, Any]) -> list[dict[str, str]]:
     findings = []
     for exchange in _all_exchanges(dataset):
+        lookup_status = _flow_lookup_status(exchange)
+        if lookup_status in {"fetch_failed", "not_found"}:
+            # The flow itself could not be obtained; process.flow.version_identity
+            # reports that once, without repeating every derived metadata gap.
+            continue
         missing = []
         if not exchange["flow_type"]:
             missing.append("流类型")
@@ -224,16 +240,20 @@ def _check_exchange_metadata(dataset: dict[str, Any]) -> list[dict[str, str]]:
         elif exchange.get("reference_property_binding") == "matched" and not _flatten_text(exchange.get("unit")).strip():
             missing.append("参考单位")
         if missing:
-            findings.append(
-                _finding(
-                    "process.flow.semantic_match",
-                    "input_gap",
-                    f"输入/输出 / {_exchange_label(exchange)}",
-                    f"缺少{'、'.join(missing)}。",
-                    "当前审核材料不足以核对流角色及单位，不能据此认定提交内容错误。",
-                    f"补充该流对应版本的{'、'.join(missing)}及关联证据。",
-                )
+            finding = _finding(
+                "process.flow.semantic_match",
+                "input_gap",
+                f"输入/输出 / {_exchange_label(exchange)}",
+                f"缺少{'、'.join(missing)}。",
+                "当前审核材料不足以核对流角色及单位，不能据此认定提交内容错误。",
+                f"补充该流对应版本的{'、'.join(missing)}及关联证据。",
             )
+            unit_status = str((exchange.get("flow_lookup") or {}).get("unit_status") or "")
+            if lookup_status == "fetched" and unit_status == "fetch_failed" and missing == ["参考单位"]:
+                finding = _auditor_side(
+                    finding, "审核侧补取流属性或单位组失败：重新获取后复核参考单位；不要求提交者修改。"
+                )
+            findings.append(finding)
     return findings
 
 
@@ -242,6 +262,35 @@ def _check_flow_version_identity(dataset: dict[str, Any]) -> list[dict[str, str]
     for exchange in _all_exchanges(dataset):
         flow_uuid = str(exchange.get("flow_uuid") or "")
         binding = exchange.get("flow_binding") or {}
+        lookup = exchange.get("flow_lookup") or {}
+        lookup_status = str(lookup.get("status") or "")
+        if lookup_status == "not_found":
+            findings.append(
+                _finding(
+                    "process.flow.version_identity",
+                    "input_gap",
+                    f"输入/输出 / {_exchange_label(exchange)}",
+                    f"平台中未找到该交换引用的流数据集：UUID/版本 {binding.get('reference_uuid') or flow_uuid or '缺失'} / {binding.get('reference_version') or exchange.get('flow_version') or '缺失'}。",
+                    "引用的流版本在平台中不存在，无法核对流类型、分类、参考属性和单位。",
+                    "核对该交换引用的流 UUID 和版本，改为引用平台中实际存在的流版本。",
+                )
+            )
+            continue
+        if lookup_status == "fetch_failed":
+            findings.append(
+                _auditor_side(
+                    _finding(
+                        "process.flow.version_identity",
+                        "input_gap",
+                        f"输入/输出 / {_exchange_label(exchange)}",
+                        f"审核工具未能获取该交换引用的流数据集（{lookup.get('error') or '原因未知'}）。",
+                        "流证据缺失属于审核侧取证失败，不能据此认定提交内容错误，也不能视为流和单位已核验。",
+                        "",
+                    ),
+                    "审核侧重新获取该 UUID/版本的流数据集后复核；不要求提交者修改。",
+                )
+            )
+            continue
         if binding.get("status") in {"missing", "mismatch", "incomplete", "legacy"}:
             findings.append(
                 _finding(

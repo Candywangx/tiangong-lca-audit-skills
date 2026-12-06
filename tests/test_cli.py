@@ -306,49 +306,179 @@ def test_save_result_draft_dry_run_does_not_create_write_client(tmp_path, monkey
     assert '"submitted": false' in output
 
 
-def test_save_result_draft_execute_uses_reject_account(monkeypatch, tmp_path, capsys):
-    result_path = tmp_path / "result.json"
-    result_path.write_text(
-        json.dumps(
-            {
-                "review_task_id": "review-1",
-                "dataset_id": "dataset-1",
-                "conclusion": "rejected",
-                "summary": "Needs revision",
-                "findings": [
-                    {
-                        "rule_id": "process.object.consistency",
-                        "severity": "blocking",
-                        "judgment": "对象不一致",
-                        "evidence": "名称和技术描述冲突",
-                        "suggestion": "统一过程对象描述。",
-                    }
-                ],
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
+def _gated_case(tmp_path, monkeypatch, *, conclusion="不通过", complete=True, review_id="review-1"):
+    """A local case that satisfies the shared write gate (duplicate check, snapshot, report)."""
+    from tiangong_audit.workflows.model_review import dataset_snapshot_sha256
+    from tiangong_audit.workflows.semantic_review import (
+        SEMANTIC_REVIEW_SCHEMA_VERSION,
+        build_platform_result,
     )
-    calls = {}
+    from tiangong_audit.workflows.title_duplicate import check_title_duplicates
 
+    monkeypatch.setattr("tiangong_audit.cli.ROOT", tmp_path)
+    assert create_case(
+        Namespace(
+            case_id=review_id, title="", batch_id="batch-1", dataset_id="dataset-1",
+            version="01.01.000", dataset_type="process", name_zh="", name_en="", force=False,
+        )
+    ) == 0
+    case_root = tmp_path / "cases/active" / review_id
+    raw = {"processDataSet": {"processInformation": {"dataSetInformation": {
+        "name": {"baseName": [{"@xml:lang": "zh", "#text": "叶片制造"}]}
+    }}}}
+    row = {"id": "dataset-1", "version": "01.01.000", "json": raw}
+
+    class SearchAPI:
+        def search_title(self, dataset_type, language, title):
+            return [row]
+
+    def write(relative, value):
+        path = case_root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+
+    write("snapshots/dataset.raw.json", raw)
+    write("snapshots/dataset-row.json", row)
+    write("snapshots/title-duplicate-check.json", check_title_duplicates(row, "process", SearchAPI()))
+    sha = dataset_snapshot_sha256(raw)
+    platform_conclusion = {"通过": "approved", "不通过": "rejected"}.get(conclusion, "manual_review")
+    findings = [{
+        "rule_id": "process.object.consistency", "severity": "blocking",
+        "location": "过程信息 / 名称", "evidence": "名称和技术描述冲突",
+        "judgment": "对象不一致", "suggestion": "统一过程对象描述。",
+        "source": "agent-review",
+    }] if conclusion == "不通过" else []
+    semantic = {
+        "schema_version": SEMANTIC_REVIEW_SCHEMA_VERSION,
+        "review_task_id": review_id, "dataset_id": "dataset-1", "version": "01.01.000",
+        "dataset_type": "process", "dataset_snapshot_sha256": sha,
+        "conclusion": conclusion, "platform_conclusion": platform_conclusion,
+        "summary": {"blocking": len(findings), "advisory": 0, "manual_review": 0, "input_gap": 0},
+        "source_consistency": {"conclusion": "一致"},
+        "rule_compliance": {"conclusion": "符合规则" if not findings else "不符合规则"},
+        "agent_review": {"present": True, "valid": True},
+        "audit_completeness": {"complete": complete, "missing": [] if complete else ["core_claims_unverified"]},
+        "source_summary": {"artifact_count": 1, "check_count": 1},
+        "findings": findings,
+        "platform_opinions": [],
+        "report_note": "正式审核报告。",
+    }
+    write("reports/semantic-review.json", semantic)
+    result = build_platform_result(semantic)
+    write("reports/audit-result.platform.json", result)
+    return case_root, case_root / "reports/audit-result.platform.json"
+
+
+_DEFAULT_LIVE_RAW = {"processDataSet": {"processInformation": {"dataSetInformation": {
+    "name": {"baseName": [{"@xml:lang": "zh", "#text": "叶片制造"}]}
+}}}}
+
+
+class _CommentStore:
+    """Fake platform task/dataset/comment tables for write-gate & readback tests."""
+
+    def __init__(
+        self, *, persist=True, response=None,
+        live_dataset_id="dataset-1", live_version="01.01.000", live_raw=None,
+        submitted_state_code=1,
+    ):
+        self.persist = persist
+        self.response = response if response is not None else {"ok": True}
+        self.live_dataset_id = live_dataset_id
+        self.live_version = live_version
+        self.live_raw = live_raw if live_raw is not None else _DEFAULT_LIVE_RAW
+        self.submitted_state_code = submitted_state_code
+        self.rows = []
+        self.calls = {}
+
+    def review_api(self, expected_client):
+        store = self
+
+        class FakeReviewAPI:
+            def __init__(self, client):
+                assert client == expected_client
+
+            def get_task(self, task_id):
+                store.calls["get_task"] = task_id
+                return {
+                    "id": task_id, "data_id": store.live_dataset_id, "data_version": store.live_version,
+                    "json": {"data": {"table": "processes"}},
+                }
+
+            def save_comment_draft(self, task_id, comment):
+                store.calls["draft"] = {"task_id": task_id, "comment": comment}
+                if store.persist:
+                    store.rows = [{"review_id": task_id, "reviewer_id": "user-1", "state_code": 0, "json": comment}]
+                return store.response
+
+            def submit_result(self, task_id, result):
+                store.calls["submit"] = task_id
+                comment = {
+                    "conclusion": result.conclusion,
+                    "summary": result.summary,
+                    "findings": [
+                        {
+                            "id": f.id, "severity": f.severity.value, "title": f.title,
+                            "description": f.description, "evidence": f.evidence,
+                            "suggested_fix": f.suggested_fix, "related_field": f.related_field,
+                            "tags": f.tags,
+                        }
+                        for f in result.findings
+                    ],
+                    "auditor_notes": result.auditor_notes,
+                }
+                if store.persist:
+                    store.rows = [{
+                        "review_id": task_id, "reviewer_id": "user-1",
+                        "state_code": store.submitted_state_code, "json": comment,
+                    }]
+                return store.response
+
+            def get_comments(self, task_id, *, scope="mine"):
+                return list(store.rows)
+
+        return FakeReviewAPI
+
+    def dataset_api(self, expected_client):
+        store = self
+
+        class FakeDatasetAPI:
+            def __init__(self, client):
+                assert client == expected_client
+
+            def get_process(self, dataset_id, version):
+                store.calls["get_process"] = (dataset_id, version)
+                return {"id": dataset_id, "version": version, "json": store.live_raw}
+
+            def get_model(self, dataset_id, version):
+                store.calls["get_model"] = (dataset_id, version)
+                return {"id": dataset_id, "version": version, "json": store.live_raw}
+
+        return FakeDatasetAPI
+
+
+def _install_platform(monkeypatch, comments, client_name="reject-client", calls=None):
     def fake_client(**kwargs):
-        calls["client"] = kwargs
-        return "reject-client"
-
-    class FakeReviewAPI:
-        def __init__(self, client):
-            assert client == "reject-client"
-
-        def save_comment_draft(self, task_id, comment):
-            calls["draft"] = {"task_id": task_id, "comment": comment}
-            return {"ok": True}
+        if calls is not None:
+            calls["client"] = kwargs
+        return client_name
 
     monkeypatch.setattr("tiangong_audit.cli.tiangong_api.TiangongAPIClient", fake_client)
-    monkeypatch.setattr("tiangong_audit.cli.tiangong_api.ReviewAPI", FakeReviewAPI)
+    monkeypatch.setattr("tiangong_audit.cli.tiangong_api.ReviewAPI", comments.review_api(client_name))
+    monkeypatch.setattr("tiangong_audit.cli.tiangong_api.DatasetAPI", comments.dataset_api(client_name))
+    monkeypatch.setattr("tiangong_audit.cli._get_current_user_id", lambda client: "user-1")
+
+
+def test_save_result_draft_execute_uses_reject_account(monkeypatch, tmp_path, capsys):
+    _, result_path = _gated_case(tmp_path, monkeypatch)
+    calls = {}
+    comments = _CommentStore()
+    _install_platform(monkeypatch, comments, calls=calls)
 
     args = Namespace(
         result=str(result_path),
         review_id=None,
+        batch_id=None,
         account_role="reject",
         execute=True,
         output=None,
@@ -356,42 +486,18 @@ def test_save_result_draft_execute_uses_reject_account(monkeypatch, tmp_path, ca
 
     assert save_result_draft(args) == 0
     assert calls["client"] == {"account_role": "reject", "allow_writes": True}
-    assert calls["draft"]["task_id"] == "review-1"
-    assert calls["draft"]["comment"]["findings"][0]["suggested_fix"] == "统一过程对象描述。"
-    assert '"submitted": false' in capsys.readouterr().out
+    assert comments.calls["draft"]["task_id"] == "review-1"
+    assert comments.calls["draft"]["comment"]["findings"][0]["suggested_fix"] == "统一过程对象描述。"
+    output = capsys.readouterr().out
+    assert '"submitted": false' in output
+    assert '"readback"' in output
 
 
 def test_save_result_draft_defaults_account_role_from_conclusion(monkeypatch, tmp_path, capsys):
-    result_path = tmp_path / "result.json"
-    result_path.write_text(
-        json.dumps(
-            {
-                "review_task_id": "review-1",
-                "dataset_id": "dataset-1",
-                "conclusion": "approved",
-                "summary": "Can pass",
-                "findings": [],
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
+    _, result_path = _gated_case(tmp_path, monkeypatch, conclusion="通过")
     calls = {}
-
-    def fake_client(**kwargs):
-        calls["client"] = kwargs
-        return "pass-client"
-
-    class FakeReviewAPI:
-        def __init__(self, client):
-            assert client == "pass-client"
-
-        def save_comment_draft(self, task_id, comment):
-            calls["draft"] = {"task_id": task_id, "comment": comment}
-            return {"ok": True}
-
-    monkeypatch.setattr("tiangong_audit.cli.tiangong_api.TiangongAPIClient", fake_client)
-    monkeypatch.setattr("tiangong_audit.cli.tiangong_api.ReviewAPI", FakeReviewAPI)
+    comments = _CommentStore()
+    _install_platform(monkeypatch, comments, client_name="pass-client", calls=calls)
 
     assert save_result_draft(
         Namespace(
@@ -405,57 +511,14 @@ def test_save_result_draft_defaults_account_role_from_conclusion(monkeypatch, tm
     ) == 0
 
     assert calls["client"] == {"account_role": "pass", "allow_writes": True}
-    assert calls["draft"]["task_id"] == "review-1"
+    assert comments.calls["draft"]["task_id"] == "review-1"
     assert '"account_role": "pass"' in capsys.readouterr().out
 
 
 def test_save_result_draft_execute_updates_case_and_operation_log(monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr("tiangong_audit.cli.ROOT", tmp_path)
-    assert create_case(
-        Namespace(
-            case_id="review-1",
-            title="",
-            batch_id="batch-1",
-            dataset_id="dataset-1",
-            version="01.01.000",
-            dataset_type="process",
-            name_zh="",
-            name_en="",
-            force=False,
-        )
-    ) == 0
+    case_root, result_path = _gated_case(tmp_path, monkeypatch)
     capsys.readouterr()
-    result_path = (
-        tmp_path
-        / "cases/active/review-1/reports/audit-result.platform.json"
-    )
-    result_path.parent.mkdir(parents=True, exist_ok=True)
-    result_path.write_text(
-        json.dumps(
-            {
-                "review_task_id": "review-1",
-                "dataset_id": "dataset-1",
-                "conclusion": "rejected",
-                "summary": "Needs revision",
-                "findings": [],
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-
-    def fake_client(**kwargs):
-        return "reject-client"
-
-    class FakeReviewAPI:
-        def __init__(self, client):
-            assert client == "reject-client"
-
-        def save_comment_draft(self, task_id, comment):
-            return {"ok": True, "review_id": task_id}
-
-    monkeypatch.setattr("tiangong_audit.cli.tiangong_api.TiangongAPIClient", fake_client)
-    monkeypatch.setattr("tiangong_audit.cli.tiangong_api.ReviewAPI", FakeReviewAPI)
+    _install_platform(monkeypatch, _CommentStore())
 
     assert save_result_draft(
         Namespace(
@@ -468,19 +531,240 @@ def test_save_result_draft_execute_updates_case_and_operation_log(monkeypatch, t
         )
     ) == 0
 
-    case_json = json.loads(
-        (tmp_path / "cases/active/review-1/case.json").read_text(
-            encoding="utf-8"
-        )
-    )
+    case_json = json.loads((case_root / "case.json").read_text(encoding="utf-8"))
     assert case_json["status"] == "draft_saved"
     assert case_json["platform_state"] == "draft_saved"
     assert case_json["steps"]["platform_written"] is True
-    oplog = (
-        tmp_path / "cases/active/review-1/operations/oplog.jsonl"
-    ).read_text(encoding="utf-8")
+    oplog = (case_root / "operations/oplog.jsonl").read_text(encoding="utf-8")
     assert '"operation": "app_review_save_comment_draft"' in oplog
     assert '"status": "completed"' in oplog
+    assert '"readback"' in oplog
+
+
+def _no_client(**kwargs):
+    raise AssertionError("write client must not be created when write preconditions fail")
+
+
+def _draft_args(result_path, **overrides):
+    values = dict(result=str(result_path), review_id=None, batch_id=None,
+                  account_role="reject", execute=True, output=None)
+    values.update(overrides)
+    return Namespace(**values)
+
+
+def test_save_result_draft_rejects_review_id_that_differs_from_result(monkeypatch, tmp_path, capsys):
+    _, result_path = _gated_case(tmp_path, monkeypatch)
+    monkeypatch.setattr("tiangong_audit.cli.tiangong_api.TiangongAPIClient", _no_client)
+
+    assert save_result_draft(_draft_args(result_path, review_id="review-2")) == 1
+    assert "does not match result review_task_id" in capsys.readouterr().err
+
+
+def test_save_result_draft_requires_local_case_for_execute(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr("tiangong_audit.cli.ROOT", tmp_path)
+    result_path = tmp_path / "result.json"
+    result_path.write_text(json.dumps({
+        "review_task_id": "review-9", "dataset_id": "dataset-1", "conclusion": "rejected",
+        "summary": "x", "findings": [],
+    }), encoding="utf-8")
+    monkeypatch.setattr("tiangong_audit.cli.tiangong_api.TiangongAPIClient", _no_client)
+
+    assert save_result_draft(_draft_args(result_path)) == 1
+    assert "本地审核案件" in capsys.readouterr().err
+    # Dry-run still previews, but reports the unmet preconditions.
+    assert save_result_draft(_draft_args(result_path, execute=False)) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["write_preconditions"]["ok"] is False
+
+
+@pytest.mark.parametrize("breakage, message", [
+    ("no_duplicate_check", "题目查重"),
+    ("stale_snapshot", "dataset_snapshot_sha256"),
+    ("edited_conclusion", "结论与正式审核报告不一致"),
+    ("edited_summary", "summary"),
+    ("edited_findings", "findings"),
+    ("edited_auditor_notes", "auditor_notes"),
+    ("legacy_result", "dataset_snapshot_sha256"),
+])
+def test_save_result_draft_refuses_untraceable_writes(monkeypatch, tmp_path, capsys, breakage, message):
+    case_root, result_path = _gated_case(tmp_path, monkeypatch)
+    monkeypatch.setattr("tiangong_audit.cli.tiangong_api.TiangongAPIClient", _no_client)
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    if breakage == "no_duplicate_check":
+        (case_root / "snapshots/title-duplicate-check.json").unlink()
+    elif breakage == "stale_snapshot":
+        from tiangong_audit.workflows.title_duplicate import check_title_duplicates
+
+        raw_path = case_root / "snapshots/dataset.raw.json"
+        raw = json.loads(raw_path.read_text(encoding="utf-8"))
+        raw["processDataSet"]["processInformation"]["time"] = {"referenceYear": "2025"}
+        raw_path.write_text(json.dumps(raw), encoding="utf-8")
+        row = {"id": "dataset-1", "version": "01.01.000", "json": raw}
+
+        class SearchAPI:
+            def search_title(self, dataset_type, language, title):
+                return [row]
+
+        # The duplicate gate is re-run on the new content, so only the stale
+        # report/result binding remains to stop the write.
+        (case_root / "snapshots/dataset-row.json").write_text(json.dumps(row), encoding="utf-8")
+        (case_root / "snapshots/title-duplicate-check.json").write_text(
+            json.dumps(check_title_duplicates(row, "process", SearchAPI())), encoding="utf-8"
+        )
+    elif breakage == "edited_conclusion":
+        result["conclusion"] = "manual_review"
+    elif breakage == "edited_summary":
+        result["summary"] = {"conclusion_zh": "篡改摘要"}
+    elif breakage == "edited_findings":
+        result["findings"].append({
+            "id": "fabricated_1", "severity": "blocking", "title": "伪造问题",
+            "description": "正式报告中不存在", "evidence": "无", "suggested_fix": "无",
+            "related_field": "名称", "tags": [],
+        })
+    elif breakage == "edited_auditor_notes":
+        result["auditor_notes"] = "被手工替换的退回意见"
+    elif breakage == "legacy_result":
+        result.pop("dataset_snapshot_sha256")
+    result_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+
+    assert save_result_draft(_draft_args(result_path)) == 1
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("drift_kwargs, message", [
+    ({"live_version": "01.02.000"}, "平台任务目标已变更"),
+    ({"live_raw": {"processDataSet": {"processInformation": {"time": {"referenceYear": "2026"}}}}}, "平台数据集内容已变化"),
+])
+def test_draft_and_submit_stop_when_platform_target_drifted(monkeypatch, tmp_path, capsys, drift_kwargs, message):
+    _, result_path = _gated_case(tmp_path, monkeypatch)
+
+    draft_store = _CommentStore(**drift_kwargs)
+    _install_platform(monkeypatch, draft_store)
+    assert save_result_draft(_draft_args(result_path)) == 1
+    assert message in capsys.readouterr().err
+    assert "draft" not in draft_store.calls
+
+    submit_store = _CommentStore(**drift_kwargs)
+    _install_platform(monkeypatch, submit_store, client_name="member-client")
+    submit_args = Namespace(result=str(result_path), output=None, force=True,
+                            confirm_submit="app_review_submit_comment", account_role="member", batch_id=None)
+    assert submit_result(submit_args) == 1
+    assert message in capsys.readouterr().err
+    assert "submit" not in submit_store.calls
+
+
+def test_save_result_draft_refuses_approval_without_complete_core_review(monkeypatch, tmp_path, capsys):
+    _, result_path = _gated_case(tmp_path, monkeypatch, conclusion="通过", complete=False)
+    monkeypatch.setattr("tiangong_audit.cli.tiangong_api.TiangongAPIClient", _no_client)
+
+    assert save_result_draft(_draft_args(result_path, account_role=None)) == 1
+    assert "核心审核尚未完成" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("comments", [
+    _CommentStore(response={"ok": False}),
+    _CommentStore(persist=False),
+])
+def test_save_result_draft_without_verified_readback_is_not_recorded_as_saved(monkeypatch, tmp_path, capsys, comments):
+    case_root, result_path = _gated_case(tmp_path, monkeypatch)
+    _install_platform(monkeypatch, comments)
+
+    assert save_result_draft(_draft_args(result_path)) == 1
+    assert "could not be verified" in capsys.readouterr().err
+    case_json = json.loads((case_root / "case.json").read_text(encoding="utf-8"))
+    assert case_json["status"] == "write_unverified"
+    assert case_json["steps"]["platform_written"] is False
+    assert '"status": "unverified"' in (case_root / "operations/oplog.jsonl").read_text(encoding="utf-8")
+
+
+def test_submit_result_is_gated_verified_and_logged(monkeypatch, tmp_path, capsys):
+    case_root, result_path = _gated_case(tmp_path, monkeypatch)
+    comments = _CommentStore()
+    _install_platform(monkeypatch, comments, client_name="member-client")
+    args = Namespace(result=str(result_path), output=None, force=True,
+                     confirm_submit="app_review_submit_comment", account_role="member", batch_id=None)
+
+    assert submit_result(args) == 0
+    case_json = json.loads((case_root / "case.json").read_text(encoding="utf-8"))
+    assert case_json["status"] == "submitted"
+    oplog = (case_root / "operations/oplog.jsonl").read_text(encoding="utf-8")
+    assert '"operation": "app_review_submit_comment"' in oplog and '"status": "completed"' in oplog
+
+
+@pytest.mark.parametrize("bad_state", [0, None, -1, True, "1"])
+def test_submit_result_rejects_non_submitted_state_on_readback(monkeypatch, tmp_path, capsys, bad_state):
+    case_root, result_path = _gated_case(tmp_path, monkeypatch)
+    comments = _CommentStore(submitted_state_code=bad_state)
+    _install_platform(monkeypatch, comments, client_name="member-client")
+    args = Namespace(result=str(result_path), output=None, force=True,
+                     confirm_submit="app_review_submit_comment", account_role="member", batch_id=None)
+
+    assert submit_result(args) == 1
+    assert "不是有效的已提交状态" in capsys.readouterr().err
+    assert json.loads((case_root / "case.json").read_text(encoding="utf-8"))["status"] == "write_unverified"
+
+
+def test_submit_result_rejects_missing_findings_on_readback(monkeypatch, tmp_path, capsys):
+    case_root, result_path = _gated_case(tmp_path, monkeypatch)
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    comments = _CommentStore(persist=False)
+    comments.rows = [{
+        "review_id": "review-1", "reviewer_id": "user-1", "state_code": 1,
+        "json": {"conclusion": result["conclusion"], "summary": result["summary"]},
+    }]
+    _install_platform(monkeypatch, comments, client_name="member-client")
+    args = Namespace(result=str(result_path), output=None, force=True,
+                     confirm_submit="app_review_submit_comment", account_role="member", batch_id=None)
+
+    assert submit_result(args) == 1
+    assert "findings" in capsys.readouterr().err
+    assert json.loads((case_root / "case.json").read_text(encoding="utf-8"))["status"] == "write_unverified"
+
+
+def test_submit_result_refuses_mismatched_case(monkeypatch, tmp_path, capsys):
+    _, result_path = _gated_case(tmp_path, monkeypatch)
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    result["dataset_id"] = "other-dataset"
+    result_path.write_text(json.dumps(result), encoding="utf-8")
+    monkeypatch.setattr("tiangong_audit.cli.tiangong_api.TiangongAPIClient", _no_client)
+    args = Namespace(result=str(result_path), output=None, force=True,
+                     confirm_submit="app_review_submit_comment", account_role="member", batch_id=None)
+
+    assert submit_result(args) == 1
+    assert "dataset_id" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("conclusion, human, expected_code", [
+    ("不通过", None, 1),
+    ("不通过", "审核员甲", 0),
+    ("通过", None, 0),
+])
+def test_process_pass_flow_execute_requires_pass_basis(monkeypatch, tmp_path, capsys, conclusion, human, expected_code):
+    _gated_case(tmp_path, monkeypatch, conclusion=conclusion)
+
+    class FakeWorkflow:
+        def __init__(self, **kwargs):
+            pass
+
+        def execute(self, review_id, output_dir, *, execute, expected=None):
+            return {"task_id": review_id}
+
+    monkeypatch.setattr("tiangong_audit.cli.ProcessPassWorkflow", FakeWorkflow)
+    monkeypatch.setattr("tiangong_audit.cli.tiangong_api.TiangongAPIClient", lambda **kwargs: "pass-client")
+    monkeypatch.setattr("tiangong_audit.cli.tiangong_api.ReviewAPI", lambda client: "review-api")
+    monkeypatch.setattr("tiangong_audit.cli.tiangong_api.DatasetAPI", lambda client: "dataset-api")
+    monkeypatch.setattr("tiangong_audit.cli._get_current_user_id", lambda client: "reviewer-1")
+
+    code = process_pass_flow(Namespace(
+        review_id="review-1", batch_id=None, output_dir=str(tmp_path / "out"), account_role="pass",
+        execute=True, output=None, human_confirmed_pass=human,
+    ))
+    assert code == expected_code
+    captured = capsys.readouterr()
+    if human:
+        assert "human_confirmed_pass:审核员甲" in captured.out
+    if expected_code:
+        assert "不能写入通过结论" in captured.err
 
 
 def test_validate_structure_writes_tidas_enhanced_result(tmp_path, monkeypatch, capsys):
@@ -518,17 +802,19 @@ def test_validate_structure_writes_tidas_enhanced_result(tmp_path, monkeypatch, 
 
 
 def test_process_pass_flow_cli_runs_workflow(monkeypatch, tmp_path, capsys):
+    _gated_case(tmp_path, monkeypatch, conclusion="通过")
     calls = {}
 
     class FakeWorkflow:
         def __init__(self, **kwargs):
             calls["init"] = kwargs
 
-        def execute(self, review_id, output_dir, *, execute):
+        def execute(self, review_id, output_dir, *, execute, expected=None):
             calls["execute"] = {
                 "review_id": review_id,
                 "output_dir": output_dir,
                 "execute": execute,
+                "expected": expected,
             }
             return {
                 "task_id": review_id,
@@ -548,7 +834,7 @@ def test_process_pass_flow_cli_runs_workflow(monkeypatch, tmp_path, capsys):
 
     args = Namespace(
         review_id="review-1",
-        output_dir=str(tmp_path),
+        output_dir=str(tmp_path / "out"),
         account_role="pass",
         execute=True,
     )
@@ -558,12 +844,15 @@ def test_process_pass_flow_cli_runs_workflow(monkeypatch, tmp_path, capsys):
     assert calls["init"]["review_api"] == "review-api"
     assert calls["init"]["dataset_api"] == "dataset-api"
     assert calls["init"]["current_user_id"] == "reviewer-1"
-    assert calls["execute"] == {
-        "review_id": "review-1",
-        "output_dir": tmp_path,
-        "execute": True,
-    }
-    assert '"source_id": "source-1"' in capsys.readouterr().out
+    assert calls["execute"]["review_id"] == "review-1"
+    assert calls["execute"]["output_dir"] == tmp_path / "out"
+    assert calls["execute"]["execute"] is True
+    assert calls["execute"]["expected"]["dataset_id"] == "dataset-1"
+    assert calls["execute"]["expected"]["version"] == "01.01.000"
+    assert len(calls["execute"]["expected"]["dataset_snapshot_sha256"]) == 64
+    output = capsys.readouterr().out
+    assert '"source_id": "source-1"' in output
+    assert '"write_basis": "semantic_review_report"' in output
 
 
 def test_process_pass_flow_defaults_to_case_operations_dir(monkeypatch, tmp_path, capsys):
@@ -588,9 +877,10 @@ def test_process_pass_flow_defaults_to_case_operations_dir(monkeypatch, tmp_path
         def __init__(self, **kwargs):
             pass
 
-        def execute(self, review_id, output_dir, *, execute):
+        def execute(self, review_id, output_dir, *, execute, expected=None):
             calls["output_dir"] = output_dir
             calls["execute"] = execute
+            calls["expected"] = expected
             return {"task_id": review_id, "dry_run": True}
 
     monkeypatch.setattr("tiangong_audit.cli.ProcessPassWorkflow", FakeWorkflow)
@@ -602,6 +892,7 @@ def test_process_pass_flow_defaults_to_case_operations_dir(monkeypatch, tmp_path
     monkeypatch.setattr("tiangong_audit.cli.tiangong_api.DatasetAPI", lambda client: "dataset-api")
     monkeypatch.setattr("tiangong_audit.cli._get_current_user_id", lambda client: "reviewer-1")
 
+    # Dry-run prepares payloads without the write gate.
     assert process_pass_flow(
         Namespace(
             review_id="review-1",
@@ -617,6 +908,7 @@ def test_process_pass_flow_defaults_to_case_operations_dir(monkeypatch, tmp_path
         tmp_path / "cases/active/review-1/operations/process-pass"
     )
     assert calls["execute"] is False
+    assert calls["expected"] is None
     oplog = (
         tmp_path / "cases/active/review-1/operations/oplog.jsonl"
     ).read_text(encoding="utf-8")
@@ -1147,3 +1439,29 @@ def test_agent_validate_input_distinguishes_structure_and_case_evidence(tmp_path
     args.case_root = str(tmp_path)
     assert agent_findings_validate(args) == 1
     assert 'missing' in capsys.readouterr().err
+
+
+def test_gate_related_subcommands_are_registered():
+    from tiangong_audit.cli import source_resolve_related, model_pass_flow
+
+    parser = build_parser()
+    args = parser.parse_args([
+        "source", "resolve-related", "--review-id", "r1", "--source-dir", "source-001",
+        "--reference", "Supplementary Table S8", "--status", "unavailable",
+        "--judgment", "出版商不提供", "--affected-field", "process.time.referenceYear",
+    ])
+    assert args.func is source_resolve_related
+    assert args.affected_field == ["process.time.referenceYear"]
+    args = parser.parse_args(["model-pass-flow", "--review-id", "r1", "--human-confirmed-pass", "审核员甲"])
+    assert args.func is model_pass_flow and args.human_confirmed_pass == "审核员甲"
+    args = parser.parse_args(["submit-result", "--result", "r.json", "--batch-id", "b1"])
+    assert args.batch_id == "b1"
+
+
+def test_case_coverage_distinguishes_incomplete_and_unverified_states():
+    from tiangong_audit.cli import _audit_state, _next_step
+
+    assert _audit_state({"status": "reported_incomplete"}, {"steps": {}}) == "reported_incomplete"
+    assert _audit_state({"status": "write_unverified"}, {"steps": {}}) == "write_unverified"
+    assert "close core review gaps" in _next_step("reported_incomplete")
+    assert "read back" in _next_step("write_unverified")

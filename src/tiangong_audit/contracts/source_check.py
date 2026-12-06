@@ -19,7 +19,11 @@ def source_check_errors(check: Any, *, case_root: Path, claims: dict[str, Any], 
     claim = check.get('field')
     if not isinstance(claim, str) or claim not in claims:
         errors.append('field must identify a claim in claims.json')
-    elif 'dataset_value' in check and check['dataset_value'] != claims[claim]:
+    elif 'dataset_value' not in check:
+        # Without the value the check was made against, a re-intake that changed
+        # this claim would silently reuse a judgment about different content.
+        errors.append('dataset_value is required to bind the check to the current claim value')
+    elif check['dataset_value'] != claims[claim]:
         errors.append('dataset_value does not match the claimed field value')
     if not isinstance(status, str) or status not in {'matched', 'conflict', 'not_applicable'}:
         return errors

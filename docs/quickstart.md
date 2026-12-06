@@ -13,13 +13,19 @@
 
 ## 0. 一次性准备
 
+从本仓库根目录执行。已有 `.env` 时保留原配置；只有首次创建时才复制示例：
+
 ```bash
-cp .env.example .env   # 把拿到的 key/账号填进去，保持 TIANGONG_API_ALLOW_WRITES=false
+if [ ! -e .env ]; then
+  cp .env.example .env
+fi
+# 首次创建后填写 key/账号，保持 TIANGONG_API_ALLOW_WRITES=false
 npm install            # TIDAS 结构校验需要
-uv run python -m tiangong_audit.cli check   # 自检，应输出 passed
+uv run python -m tiangong_audit.cli check   # 本地合约自检，不验证在线连接
 ```
 
-命令都用 `uv run`，依赖会自动装好。
+命令都用 `uv run`，依赖会自动装好。更换 Agent 时先按
+[环境启动与验证](environment.md#更换-agent-后的启动与验证)检查配置和平台连接，再进入审核。
 
 ## 1. 找一条要审的任务
 
@@ -61,10 +67,10 @@ Agent），直接说"审核 `<review_id>`"，它会按 SKILL.md 完成下面两�
 PDF、Office、图片和复杂表格先用 `skill/document-granular-decompose` 做默认 advanced 高保真解析，再回填证据包。
 小 source 同步；长文档加 `--async`，需要独立图片描述时选图片增强模式。模式、恢复和配置见
 [解析合同](../skill/document-granular-decompose/references/request-response.md)及其[环境说明](../skill/document-granular-decompose/references/env.md)。
-从仓库根目录运行，解析服务变量须已导出：
+从仓库根目录运行，通过 `--env-file .env` 将解析服务变量加载到脚本进程：
 
 ```bash
-python3 skill/document-granular-decompose/scripts/mineru_fulltext_extract.py \
+uv run --env-file .env python skill/document-granular-decompose/scripts/mineru_fulltext_extract.py \
   --file /path/to/source.pdf \
   --output-dir "cases/active/<review_id>/sources/source-001/parser-output"
 

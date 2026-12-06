@@ -19,6 +19,12 @@
     "dataset_id": {
       "type": "string"
     },
+    "dataset_version": {
+      "type": "string"
+    },
+    "dataset_snapshot_sha256": {
+      "type": "string"
+    },
     "dataset_type": {
       "enum": [
         "process",

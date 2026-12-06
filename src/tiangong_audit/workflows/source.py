@@ -10,6 +10,12 @@ from uuid import uuid4
 
 from tiangong_audit.case_store import CaseStore
 from tiangong_audit.contracts import SourceArtifact, SourceRef
+from tiangong_audit.contracts.related_artifact import (
+    RELATED_ARTIFACTS_RELATIVE_PATH,
+    RELATED_ARTIFACTS_SCHEMA_VERSION,
+    related_artifact_key,
+    resolution_errors,
+)
 from tiangong_audit.integrations import tiangong_api
 from tiangong_audit.sources import (
     download_platform_external_doc,
@@ -499,3 +505,68 @@ def _external_doc_name(uri: str) -> str:
     if text.startswith("external_docs/"):
         return text.removeprefix("external_docs/").lstrip("/")
     return ""
+
+
+def record_related_artifact_resolution(
+    review_id: str,
+    *,
+    root: Path,
+    source_dir_name: str,
+    reference: str,
+    status: str,
+    judgment: str,
+    evidence_refs: list[str] | None = None,
+    affected_fields: list[str] | None = None,
+    reviewer: str = "",
+    case_store: CaseStore | None = None,
+    batch_id: str | None = None,
+) -> dict[str, Any]:
+    """Close one supplementary-material follow-up with its own evidence.
+
+    Closures live outside the source manifest because the manifest's
+    requirements are regenerated whenever the source text is re-extracted.
+    """
+
+    store = case_store or CaseStore(root / "cases")
+    manifest = store.get_case(review_id, batch_id=batch_id)
+    _safe_attachment_name(source_dir_name, "source directory")
+    case_root = root / "cases" / manifest.case_dir
+    source_manifest = case_root / "sources" / source_dir_name / "manifest.json"
+    if not source_manifest.is_file():
+        raise ValueError(f"Source directory has no manifest: {source_dir_name}")
+    requirements = json.loads(source_manifest.read_text(encoding="utf-8")).get("related_artifact_requirements") or []
+    key = related_artifact_key(source_dir_name, reference)
+    if not any(
+        related_artifact_key(source_dir_name, str(item.get("reference") or "")) == key
+        for item in requirements if isinstance(item, dict)
+    ):
+        raise ValueError(f"{source_dir_name} has no supplementary follow-up named {reference!r}")
+    item: dict[str, Any] = {
+        "source_dir": source_dir_name,
+        "reference": reference,
+        "status": status,
+        "judgment": judgment,
+        "evidence_refs": list(evidence_refs or []),
+        "affected_fields": list(affected_fields or []),
+        "reviewer": reviewer,
+    }
+    errors = resolution_errors(item, case_root=case_root)
+    if errors:
+        raise ValueError("; ".join(errors))
+    path = case_root / RELATED_ARTIFACTS_RELATIVE_PATH
+    payload = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    items = payload.get("items") if isinstance(payload, dict) and isinstance(payload.get("items"), list) else []
+    items = [
+        existing for existing in items
+        if not (isinstance(existing, dict)
+                and related_artifact_key(existing.get("source_dir", ""), existing.get("reference", "")) == key)
+    ]
+    items.append(item)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "schema_version": RELATED_ARTIFACTS_SCHEMA_VERSION,
+        "items": items,
+    }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    manifest.artifacts["related_artifacts"] = _case_path_label(path, root)
+    store.write_case(manifest)
+    return {"review_id": review_id, "path": _case_path_label(path, root), "item": item}

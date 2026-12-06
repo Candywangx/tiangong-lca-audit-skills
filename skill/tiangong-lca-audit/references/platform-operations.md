@@ -2,7 +2,11 @@
 
 审核判断与平台操作是两条独立流程。审核结果写回先形成并由人工确认审核结论；审核前的专家推荐与分配按下方独立流程处理。
 
-执行任何通过、退回或审核意见写入前，须确认 `audit-policy.md` 的题目查重关卡已完成；若案件因同题目同内容等待人工确认，停止本轮操作。
+## 写入前置校验与读回
+
+写入前须过 `audit-policy.md` 题目查重关卡，等待人工确认时停止。执行写入共用校验：任务/数据集/版本与案件一致（`--review-id` 不可改写目标）；结果文件与正式报告绑定当前快照 hash 且结论/摘要/发现/退回意见完全一致；写“通过”须报告为“通过”且 `audit_completeness.complete` 为真；通过流程依据为该报告或 `--human-confirmed-pass <审核员>`；写前均实时核对平台任务与数据未变化。dry-run 在 `write_preconditions` 列出未满足项。
+
+写后重新读取评论（当前账号；草稿 `state_code=0`，提交 `state_code>0`，完整意见一致），失败或不符记 `write_unverified`，不得声称完成。
 
 ## 读取待审核数据
 
@@ -132,7 +136,6 @@
 3. 确认 `common:scope[0].common:method.@name` 为 `质量平衡`。
 4. 确认 `common:referenceToCompleteReviewReport.@refObjectId` 是本次创建的 source ID。
 5. 重新读取 `sources`，确认 source 的 `user_id` 是当前分配审核员账号，且 `referenceToDigitalFile.@uri` 指向本次上传的 DOCX。
-6. 不自动提交审核；只暂存，除非用户另行明确要求提交。
 
 ## 模型数据通过流程
 
@@ -156,7 +159,6 @@
 - 方法名称：质量平衡。
 - 审查详情：中英文都要填写，说明对象、边界、参考流或目标量、主要清单或模型结构与通过判断。
 - 完整审查报告：选择本次为该数据集创建的来源数据集。
-- 暂存后重新读取评论，确认 `comment_state_code=0` 且完整审查报告引用的 `@refObjectId` 为本次创建的来源 ID。
 
 ## 不通过流程
 
@@ -177,20 +179,7 @@
 4. 不改变任务队列状态。
 5. 写入前必须先 dry-run 生成 payload，并由用户确认内容无误。
 
-推荐命令：
-
-```bash
-uv run python -m tiangong_audit.cli save-result-draft \
-  --result cases/active/<batch-id>/reviews/<review-id>/reports/audit-result.platform.json
-```
-
-确认无误后：
-
-```bash
-uv run python -m tiangong_audit.cli save-result-draft \
-  --result cases/active/<batch-id>/reviews/<review-id>/reports/audit-result.platform.json \
-  --execute
-```
+命令：先运行 `save-result-draft --result cases/active/<batch-id>/reviews/<review-id>/reports/audit-result.platform.json` 预览，用户确认后同一命令加 `--execute`。
 
 ### 不通过写入 STOP/CHECKPOINT
 
@@ -222,4 +211,3 @@ uv run python -m tiangong_audit.cli save-result-draft \
 - 不得调用 `app_review_submit_comment`、`submit-result` 或直接构造 `ReviewAPI.submit_result(...)` 来执行本节流程；这些动作会从 member 待审核队列移入已审核队列。
 - 不得在真实平台使用 `app_dataset_create` 或其他创建函数探测字段。
 - 不得复用旧 source 或旧 DOCX 作为本次完整审查报告；每条数据创建本次专属来源。
-- 不得在读回验收失败时声称流程完成。

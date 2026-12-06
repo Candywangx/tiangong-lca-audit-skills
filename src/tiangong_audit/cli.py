@@ -39,6 +39,16 @@ from tiangong_audit.workflows import (
     resolve_sources,
     semantic_review,
 )
+from tiangong_audit.workflows.model_review import dataset_snapshot_sha256
+from tiangong_audit.workflows.source import record_related_artifact_resolution
+from tiangong_audit.workflows.write_gate import (
+    WritePreconditionError,
+    comment_payload_from_result,
+    is_approval,
+    require_pass_flow_write,
+    require_result_write,
+    verify_live_platform_target,
+)
 from tiangong_audit.integrations import tiangong_api
 from tiangong_audit.integrations.tidas_sdk import (
     TidasSdkValidationError,
@@ -125,6 +135,9 @@ REQUIRED_PATHS = (
     "src/tiangong_audit/workflows/intake.py",
     "src/tiangong_audit/workflows/semantic_review.py",
     "src/tiangong_audit/workflows/source.py",
+    "src/tiangong_audit/workflows/write_gate.py",
+    "src/tiangong_audit/workflows/linked_flows.py",
+    "src/tiangong_audit/contracts/related_artifact.py",
     "tests/test_skill_contract.py",
     "tests/test_rules.py",
     "tests/test_agent_review.py",
@@ -312,7 +325,9 @@ def _case_lookup(store: CaseStore) -> dict[str, dict]:
         "initialized": 0,
         "intake_fetched": 1,
         "intake_completed": 2,
+        "reported_incomplete": 3,
         "reported": 3,
+        "write_unverified": 4,
         "draft_saved": 4,
         "submitted": 5,
         "completed": 6,
@@ -348,8 +363,12 @@ def _audit_state(record: dict | None, manifest: dict | None) -> str:
         return "not_started"
     steps = dict((manifest or {}).get("steps") or {})
     status = str(record.get("status") or "")
+    if status == "write_unverified":
+        return "write_unverified"
     if steps.get("platform_written") or status in {"draft_saved", "submitted", "completed"}:
         return "draft_saved" if status == "draft_saved" else status or "platform_written"
+    if status == "reported_incomplete":
+        return "reported_incomplete"
     if steps.get("reported") or status == "reported":
         return "reported_not_written"
     if steps.get("prechecked") or status == "intake_completed":
@@ -364,7 +383,9 @@ def _next_step(audit_state: str) -> str:
         "not_started": "run intake-review",
         "intake_fetched": "finish intake/source checks",
         "intake_completed": "run semantic review and prepare report",
+        "reported_incomplete": "close core review gaps, then re-run semantic-review",
         "reported_not_written": "save platform draft after human confirmation",
+        "write_unverified": "read back the platform comment and confirm the write manually",
         "draft_saved": "review saved draft or submit manually",
         "submitted": "done",
         "completed": "done",
@@ -620,10 +641,30 @@ def _record_pass_flow_result(
     )
 
 
-def process_pass_flow(args: argparse.Namespace) -> int:
-    """Run the fixed process-dataset pass workflow."""
+def _run_pass_flow(
+    args: argparse.Namespace, *, workflow_cls, operation: str, operation_dir: str, label: str,
+) -> int:
+    batch_id = getattr(args, "batch_id", None)
+    expected = None
+    write_basis = ""
+    if args.execute:
+        try:
+            write_context = require_pass_flow_write(
+                root=ROOT, store=_case_store(), review_id=args.review_id, batch_id=batch_id,
+                human_confirmed_by=getattr(args, "human_confirmed_pass", None),
+            )
+        except WritePreconditionError as error:
+            print(f"ERROR: Write preconditions not met: {error}", file=sys.stderr)
+            return 1
+        manifest = write_context.manifest
+        expected = {
+            "dataset_id": manifest.dataset_id,
+            "version": manifest.version,
+            "dataset_snapshot_sha256": write_context.snapshot_sha256,
+        }
+        write_basis = write_context.basis
     try:
-        output_dir = _pass_flow_output_dir(args, "process-pass")
+        output_dir = _pass_flow_output_dir(args, operation_dir)
     except CaseStoreError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
@@ -632,7 +673,7 @@ def process_pass_flow(args: argparse.Namespace) -> int:
             account_role=args.account_role,
             allow_writes=args.execute,
         )
-        workflow = ProcessPassWorkflow(
+        workflow = workflow_cls(
             client=client,
             review_api=tiangong_api.ReviewAPI(client),
             dataset_api=tiangong_api.DatasetAPI(client),
@@ -645,24 +686,27 @@ def process_pass_flow(args: argparse.Namespace) -> int:
             args.review_id,
             output_dir,
             execute=args.execute,
+            expected=expected,
         )
     except (OSError, json.JSONDecodeError, tiangong_api.TiangongAPIError, ProcessPassFlowError) as error:
         _record_pass_flow_result(
             args.review_id,
-            batch_id=getattr(args, "batch_id", None),
-            operation="process_pass_flow",
+            batch_id=batch_id,
+            operation=operation,
             output_dir=output_dir,
             execute=args.execute,
             status="failed",
             error=str(error),
         )
-        print(f"ERROR: Unable to run process pass flow: {error}", file=sys.stderr)
+        print(f"ERROR: Unable to run {label} pass flow: {error}", file=sys.stderr)
         return 1
 
+    if write_basis:
+        summary = {**summary, "write_basis": write_basis}
     _record_pass_flow_result(
         args.review_id,
-        batch_id=getattr(args, "batch_id", None),
-        operation="process_pass_flow",
+        batch_id=batch_id,
+        operation=operation,
         output_dir=output_dir,
         execute=args.execute,
         status="completed" if args.execute else "dry_run",
@@ -670,58 +714,22 @@ def process_pass_flow(args: argparse.Namespace) -> int:
     )
     _write_output(getattr(args, "output", None), json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
     return 0
+
+
+def process_pass_flow(args: argparse.Namespace) -> int:
+    """Run the fixed process-dataset pass workflow."""
+    return _run_pass_flow(
+        args, workflow_cls=ProcessPassWorkflow, operation="process_pass_flow",
+        operation_dir="process-pass", label="process",
+    )
 
 
 def model_pass_flow(args: argparse.Namespace) -> int:
     """Run the fixed life-cycle-model pass workflow."""
-    try:
-        output_dir = _pass_flow_output_dir(args, "model-pass")
-    except CaseStoreError as error:
-        print(f"ERROR: {error}", file=sys.stderr)
-        return 1
-    try:
-        client = tiangong_api.TiangongAPIClient(
-            account_role=args.account_role,
-            allow_writes=args.execute,
-        )
-        workflow = ModelPassWorkflow(
-            client=client,
-            review_api=tiangong_api.ReviewAPI(client),
-            dataset_api=tiangong_api.DatasetAPI(client),
-            template_path=ROOT / "skill/tiangong-lca-audit/assets/approval-report-template.docx",
-            current_user_id=_get_current_user_id(client),
-            uuid_factory=lambda: str(uuid4()),
-            today=date.today,
-        )
-        summary = workflow.execute(
-            args.review_id,
-            output_dir,
-            execute=args.execute,
-        )
-    except (OSError, json.JSONDecodeError, tiangong_api.TiangongAPIError, ProcessPassFlowError) as error:
-        _record_pass_flow_result(
-            args.review_id,
-            batch_id=getattr(args, "batch_id", None),
-            operation="model_pass_flow",
-            output_dir=output_dir,
-            execute=args.execute,
-            status="failed",
-            error=str(error),
-        )
-        print(f"ERROR: Unable to run model pass flow: {error}", file=sys.stderr)
-        return 1
-
-    _record_pass_flow_result(
-        args.review_id,
-        batch_id=getattr(args, "batch_id", None),
-        operation="model_pass_flow",
-        output_dir=output_dir,
-        execute=args.execute,
-        status="completed" if args.execute else "dry_run",
-        summary=summary,
+    return _run_pass_flow(
+        args, workflow_cls=ModelPassWorkflow, operation="model_pass_flow",
+        operation_dir="model-pass", label="model",
     )
-    _write_output(getattr(args, "output", None), json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
-    return 0
 
 
 def audit_bundle(args: argparse.Namespace) -> int:
@@ -818,50 +826,104 @@ def fetch_dataset(args: argparse.Namespace) -> int:
 
 
 def _comment_payload_from_result_data(result_data: dict) -> dict:
-    findings = []
-    for index, finding in enumerate(result_data.get("findings", [])):
-        findings.append(
-            {
-                "id": finding.get("id") or finding.get("rule_id") or f"finding_{index}",
-                "severity": finding.get("severity", "manual_review"),
-                "title": finding.get("title") or finding.get("rule_id") or f"Finding {index + 1}",
-                "description": finding.get("description")
-                or finding.get("judgment")
-                or finding.get("evidence")
-                or "",
-                "evidence": finding.get("evidence", ""),
-                "suggested_fix": finding.get("suggested_fix") or finding.get("suggestion"),
-                "related_field": finding.get("related_field") or finding.get("location"),
-                "tags": finding.get("tags", []),
-            }
-        )
-    return {
-        "conclusion": result_data["conclusion"],
-        "summary": result_data["summary"],
-        "findings": findings,
-        "auditor_notes": result_data.get("auditor_notes"),
-    }
+    return comment_payload_from_result(result_data)
 
 
 def _draft_account_role_for_result(result_data: dict) -> str:
-    conclusion = str(result_data.get("conclusion") or "").strip().lower()
-    if conclusion in {"approved", "pass", "passed", "通过"}:
-        return "pass"
-    return "reject"
+    return "pass" if is_approval(result_data.get("conclusion")) else "reject"
+
+
+class WriteReadbackError(RuntimeError):
+    """A platform write returned, but its effect could not be verified."""
+
+
+def _response_failure(response: object) -> str | None:
+    """Business-level failures that arrive with HTTP 2xx."""
+    if isinstance(response, dict):
+        for key in ("ok", "success"):
+            if response.get(key) is False:
+                return f"platform response {key}=false"
+        error = response.get("error") or response.get("errors")
+        if error:
+            return f"platform response error: {error}"
+    return None
+
+
+def _read_back_own_comment(review_api, client, review_id: str) -> tuple[str, dict]:
+    """Read the current account's comment row for one review task."""
+    user_id = _get_current_user_id(client)
+    for scope in ("mine", "all"):
+        rows = [
+            row for row in review_api.get_comments(review_id, scope=scope)
+            if isinstance(row, dict)
+            and row.get("review_id") == review_id
+            and row.get("reviewer_id") == user_id
+        ]
+        if rows:
+            return user_id, rows[0]
+    raise WriteReadbackError("未读回当前账号在该任务下的评论记录")
+
+
+def _verify_written_comment(
+    review_api, client, review_id: str, expected: dict, *, expect_draft: bool,
+) -> dict:
+    user_id, row = _read_back_own_comment(review_api, client, review_id)
+    state_code = row.get("state_code")
+    if expect_draft:
+        if type(state_code) is not int or state_code != 0:
+            raise WriteReadbackError(f"读回评论 state_code={state_code!r}，不是草稿状态 0")
+    else:
+        if type(state_code) is not int or state_code <= 0:
+            raise WriteReadbackError(
+                f"提交后读回评论 state_code={state_code!r}，不是有效的已提交状态（需为正整数）"
+            )
+    stored = row.get("json")
+    if not isinstance(stored, dict):
+        raise WriteReadbackError("读回评论缺少 json 内容")
+    mismatched = [
+        key for key, value in expected.items()
+        if not (value is None and key not in stored) and stored.get(key) != value
+    ]
+    if mismatched:
+        raise WriteReadbackError("读回评论内容与写入内容不一致：" + "、".join(mismatched))
+    return {"reviewer_id": user_id, "state_code": state_code, "verified_keys": sorted(expected)}
+
+
+def _record_unverified_write(store, manifest, *, operation: str, review_id: str, details: dict, error: str) -> None:
+    if manifest is None:
+        return
+    manifest.status = "write_unverified"
+    manifest.platform_state = "write_unverified"
+    store.write_case(manifest)
+    store.append_operation(
+        manifest,
+        OperationLogEntry(
+            operation=operation, status="unverified", target_id=review_id,
+            dry_run=False, details=details, error=error,
+        ),
+    )
 
 
 def save_result_draft(args: argparse.Namespace) -> int:
     """Save an audit comment draft without submitting the review."""
     try:
         result_data = _read_json(args.result)
-        review_id = args.review_id or result_data.get("review_task_id")
+        result_review_id = str(result_data.get("review_task_id") or "")
+        review_id = args.review_id or result_review_id
         if not review_id:
             raise KeyError("review_task_id")
         comment = _comment_payload_from_result_data(result_data)
     except (OSError, json.JSONDecodeError, KeyError, TypeError) as error:
         print(f"ERROR: Invalid result format: {error}", file=sys.stderr)
         return 1
+    if result_review_id and review_id != result_review_id:
+        print(
+            f"ERROR: --review-id {review_id} does not match result review_task_id {result_review_id}.",
+            file=sys.stderr,
+        )
+        return 1
 
+    batch_id = getattr(args, "batch_id", None)
     account_role = args.account_role or _draft_account_role_for_result(result_data)
     operation_details = {
         "account_role": account_role,
@@ -869,14 +931,24 @@ def save_result_draft(args: argparse.Namespace) -> int:
         "operation": "app_review_save_comment_draft",
         "submitted": False,
     }
+    try:
+        write_context = require_result_write(
+            root=ROOT, store=_case_store(), review_id=review_id,
+            batch_id=batch_id, result_data=result_data,
+        )
+        preconditions = {"ok": True, **write_context.summary()}
+    except WritePreconditionError as error:
+        write_context = None
+        preconditions = {"ok": False, "error": str(error)}
+
     if not args.execute:
         _append_operation_if_case(
             review_id,
-            batch_id=getattr(args, "batch_id", None),
+            batch_id=batch_id,
             operation="app_review_save_comment_draft",
             status="dry_run",
             dry_run=True,
-            details={**operation_details, "comment": comment},
+            details={**operation_details, "comment": comment, "write_preconditions": preconditions},
         )
         _write_output(
             args.output,
@@ -887,6 +959,7 @@ def save_result_draft(args: argparse.Namespace) -> int:
                     "review_id": review_id,
                     "account_role": account_role,
                     "submitted": False,
+                    "write_preconditions": preconditions,
                     "comment": comment,
                 },
                 ensure_ascii=False,
@@ -896,47 +969,68 @@ def save_result_draft(args: argparse.Namespace) -> int:
         )
         return 0
 
+    if write_context is None:
+        print(f"ERROR: Write preconditions not met: {preconditions['error']}", file=sys.stderr)
+        return 1
+    store = _case_store()
+    manifest = write_context.manifest
+    operation_details["write_preconditions"] = preconditions
     try:
         client = tiangong_api.TiangongAPIClient(
             account_role=account_role,
             allow_writes=True,
         )
-        response = tiangong_api.ReviewAPI(client).save_comment_draft(review_id, comment)
-    except tiangong_api.TiangongAPIError as error:
-        _append_operation_if_case(
-            review_id,
-            batch_id=getattr(args, "batch_id", None),
-            operation="app_review_save_comment_draft",
-            status="failed",
-            dry_run=False,
-            details=operation_details,
-            error=str(error),
+        review_api = tiangong_api.ReviewAPI(client)
+        dataset_api = tiangong_api.DatasetAPI(client)
+        operation_details["live_target_check"] = verify_live_platform_target(
+            review_api=review_api, dataset_api=dataset_api,
+            review_id=review_id, context=write_context,
+        )
+        response = review_api.save_comment_draft(review_id, comment)
+    except (WritePreconditionError, tiangong_api.TiangongAPIError) as error:
+        store.append_operation(
+            manifest,
+            OperationLogEntry(
+                operation="app_review_save_comment_draft", status="failed",
+                target_id=review_id, dry_run=False, details=operation_details, error=str(error),
+            ),
         )
         print(f"ERROR: Unable to save review draft: {error}", file=sys.stderr)
         return 1
 
-    store, manifest = _optional_case(review_id, batch_id=getattr(args, "batch_id", None))
-    if manifest is not None:
-        manifest.status = "draft_saved"
-        manifest.platform_state = "draft_saved"
-        manifest.conclusion = str(result_data.get("conclusion") or manifest.conclusion)
-        manifest.set_step("platform_written", True)
-        if args.result != "-":
-            try:
-                manifest.report = str(Path(args.result).resolve().relative_to(ROOT / "cases"))
-            except ValueError:
-                manifest.report = str(args.result)
-        store.write_case(manifest)
-        store.append_operation(
-            manifest,
-            OperationLogEntry(
-                operation="app_review_save_comment_draft",
-                status="completed",
-                target_id=review_id,
-                dry_run=False,
-                details={**operation_details, "response": response},
-            ),
+    try:
+        failure = _response_failure(response)
+        if failure:
+            raise WriteReadbackError(failure)
+        readback = _verify_written_comment(review_api, client, review_id, comment, expect_draft=True)
+    except (WriteReadbackError, tiangong_api.TiangongAPIError) as error:
+        _record_unverified_write(
+            store, manifest, operation="app_review_save_comment_draft", review_id=review_id,
+            details={**operation_details, "response": response}, error=str(error),
         )
+        print(f"ERROR: Draft write could not be verified; do not treat it as saved: {error}", file=sys.stderr)
+        return 1
+
+    manifest.status = "draft_saved"
+    manifest.platform_state = "draft_saved"
+    manifest.conclusion = str(result_data.get("conclusion") or manifest.conclusion)
+    manifest.set_step("platform_written", True)
+    if args.result != "-":
+        try:
+            manifest.report = str(Path(args.result).resolve().relative_to(ROOT / "cases"))
+        except ValueError:
+            manifest.report = str(args.result)
+    store.write_case(manifest)
+    store.append_operation(
+        manifest,
+        OperationLogEntry(
+            operation="app_review_save_comment_draft",
+            status="completed",
+            target_id=review_id,
+            dry_run=False,
+            details={**operation_details, "response": response, "readback": readback},
+        ),
+    )
     _write_output(
         args.output,
         json.dumps(
@@ -946,6 +1040,7 @@ def save_result_draft(args: argparse.Namespace) -> int:
                 "account_role": account_role,
                 "submitted": False,
                 "response": response,
+                "readback": readback,
             },
             ensure_ascii=False,
             indent=2,
@@ -976,6 +1071,14 @@ def _agent_findings_path(manifest) -> Path:
     return ROOT / "cases" / manifest.case_dir / "agent-review" / "agent-findings.json"
 
 
+def _case_snapshot_sha256(manifest) -> str | None:
+    """Hash of the case's current dataset snapshot, or None when not fetched yet."""
+    raw_path = ROOT / "cases" / manifest.case_dir / "snapshots" / "dataset.raw.json"
+    if not raw_path.exists():
+        return None
+    return dataset_snapshot_sha256(json.loads(raw_path.read_text(encoding="utf-8")))
+
+
 def agent_findings_template(args: argparse.Namespace) -> int:
     """Scaffold agent-review/agent-findings.json with every required rule pending."""
     store = _case_store()
@@ -992,6 +1095,8 @@ def agent_findings_template(args: argparse.Namespace) -> int:
         review_id=manifest.review_id,
         dataset_id=manifest.dataset_id,
         dataset_type=manifest.dataset_type,
+        dataset_version=manifest.version,
+        dataset_snapshot_sha256=_case_snapshot_sha256(manifest) or "",
     )
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(
@@ -1010,6 +1115,7 @@ def agent_findings_validate(args: argparse.Namespace) -> int:
     dataset_type = args.dataset_type or ""
     case_root = Path(args.case_root) if getattr(args, "case_root", None) else None
     expected_review_id = expected_dataset_id = None
+    expected_version = expected_snapshot_sha256 = None
     if not args.input and not args.review_id:
         print("ERROR: provide --review-id or --input.", file=sys.stderr)
         return 1
@@ -1019,20 +1125,26 @@ def agent_findings_validate(args: argparse.Namespace) -> int:
         store = _case_store()
         try:
             manifest = store.get_case(args.review_id, batch_id=args.batch_id)
-        except CaseStoreError as error:
+            expected_snapshot_sha256 = _case_snapshot_sha256(manifest)
+        except (CaseStoreError, OSError, json.JSONDecodeError) as error:
             print(f"ERROR: {error}", file=sys.stderr)
             return 1
         if not args.input:
             path = _agent_findings_path(manifest)
         case_root = ROOT / "cases" / manifest.case_dir
         expected_review_id, expected_dataset_id = manifest.review_id, manifest.dataset_id
+        expected_version = manifest.version
         dataset_type = dataset_type or manifest.dataset_type
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         print(f"ERROR: Unable to read agent findings: {error}", file=sys.stderr)
         return 1
-    errors = validate_agent_findings(payload, dataset_type=dataset_type, case_root=case_root, expected_review_id=expected_review_id, expected_dataset_id=expected_dataset_id)
+    errors = validate_agent_findings(
+        payload, dataset_type=dataset_type, case_root=case_root,
+        expected_review_id=expected_review_id, expected_dataset_id=expected_dataset_id,
+        expected_version=expected_version, expected_snapshot_sha256=expected_snapshot_sha256,
+    )
     if errors:
         for error in errors:
             print(f"ERROR: {error}", file=sys.stderr)
@@ -1040,6 +1152,29 @@ def agent_findings_validate(args: argparse.Namespace) -> int:
         return 1
     scope = "case evidence locations verified" if case_root is not None else "structure only; evidence locations not verified"
     print(f"Agent findings contract check passed ({scope}): {path}")
+    return 0
+
+
+def source_resolve_related(args: argparse.Namespace) -> int:
+    """Close one supplementary-material follow-up with evidence."""
+    try:
+        summary = record_related_artifact_resolution(
+            args.review_id,
+            root=ROOT,
+            source_dir_name=args.source_dir,
+            reference=args.reference,
+            status=args.status,
+            judgment=args.judgment,
+            evidence_refs=args.evidence_ref or [],
+            affected_fields=args.affected_field or [],
+            reviewer=args.reviewer or "",
+            case_store=_case_store(),
+            batch_id=args.batch_id,
+        )
+    except (OSError, json.JSONDecodeError, CaseStoreError, ValueError) as error:
+        print(f"ERROR: Unable to record supplementary-material closure: {error}", file=sys.stderr)
+        return 1
+    _write_output(args.output, json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
     return 0
 
 
@@ -1142,6 +1277,7 @@ def submit_result(args: argparse.Namespace) -> int:
     IMPORTANT: This operation marks the task as completed.
     Ensure you have reviewed the findings before submitting.
     """
+    operation = "app_review_submit_comment"
     try:
         # Load result from file
         result_data = _read_json(args.result)
@@ -1151,6 +1287,16 @@ def submit_result(args: argparse.Namespace) -> int:
                 "ERROR: --force requires --confirm-submit app_review_submit_comment.",
                 file=sys.stderr,
             )
+            return 1
+
+        review_id = str(result_data.get("review_task_id") or "")
+        try:
+            write_context = require_result_write(
+                root=ROOT, store=_case_store(), review_id=review_id,
+                batch_id=getattr(args, "batch_id", None), result_data=result_data,
+            )
+        except WritePreconditionError as error:
+            print(f"ERROR: Write preconditions not met: {error}", file=sys.stderr)
             return 1
 
         # Ask for confirmation
@@ -1192,33 +1338,95 @@ def submit_result(args: argparse.Namespace) -> int:
             findings=findings,
             auditor_notes=result_data.get("auditor_notes"),
         )
+    except (OSError, json.JSONDecodeError, ValueError, KeyError) as e:
+        print(f"ERROR: Invalid result format: {e}", file=sys.stderr)
+        return 1
 
+    store = _case_store()
+    manifest = write_context.manifest
+    details = {
+        "account_role": getattr(args, "account_role", None),
+        "result": args.result,
+        "operation": operation,
+        "submitted": True,
+        "write_preconditions": {"ok": True, **write_context.summary()},
+    }
+    try:
         # The write-capable client is created only after explicit confirmation.
         client = tiangong_api.TiangongAPIClient(
             account_role=getattr(args, "account_role", None),
             allow_writes=True,
         )
         review_api = tiangong_api.ReviewAPI(client)
+        dataset_api = tiangong_api.DatasetAPI(client)
+        details["live_target_check"] = verify_live_platform_target(
+            review_api=review_api, dataset_api=dataset_api,
+            review_id=review_id, context=write_context,
+        )
         response = review_api.submit_result(result.review_task_id, result)
-
-        print(f"✓ Audit result submitted successfully")
-        print(f"  Task ID: {result.review_task_id}")
-        print(f"  Conclusion: {result.conclusion}")
-
-        if args.output:
-            Path(args.output).write_text(
-                json.dumps(response, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            print(f"  Response saved to: {args.output}")
-
-        return 0
-    except tiangong_api.TiangongAPIError as e:
+    except (WritePreconditionError, tiangong_api.TiangongAPIError) as e:
+        store.append_operation(
+            manifest,
+            OperationLogEntry(operation=operation, status="failed", target_id=review_id,
+                              dry_run=False, details=details, error=str(e)),
+        )
         print(f"ERROR: Failed to submit result: {e}", file=sys.stderr)
         return 1
-    except (OSError, json.JSONDecodeError, ValueError, KeyError) as e:
-        print(f"ERROR: Invalid result format: {e}", file=sys.stderr)
+
+    expected = {
+        "conclusion": result.conclusion,
+        "summary": result.summary,
+        "findings": [
+            {
+                "id": finding.id,
+                "severity": finding.severity.value,
+                "title": finding.title,
+                "description": finding.description,
+                "evidence": finding.evidence,
+                "suggested_fix": finding.suggested_fix,
+                "related_field": finding.related_field,
+                "tags": finding.tags,
+            }
+            for finding in result.findings
+        ],
+        "auditor_notes": result.auditor_notes,
+    }
+    try:
+        failure = _response_failure(response)
+        if failure:
+            raise WriteReadbackError(failure)
+        readback = _verify_written_comment(review_api, client, review_id, expected, expect_draft=False)
+    except (WriteReadbackError, tiangong_api.TiangongAPIError) as e:
+        _record_unverified_write(
+            store, manifest, operation=operation, review_id=review_id,
+            details={**details, "response": response}, error=str(e),
+        )
+        print(f"ERROR: Submission could not be verified; do not treat it as submitted: {e}", file=sys.stderr)
         return 1
+
+    manifest.status = "submitted"
+    manifest.platform_state = "submitted"
+    manifest.conclusion = str(result.conclusion or manifest.conclusion)
+    manifest.set_step("platform_written", True)
+    store.write_case(manifest)
+    store.append_operation(
+        manifest,
+        OperationLogEntry(operation=operation, status="completed", target_id=review_id,
+                          dry_run=False, details={**details, "response": response, "readback": readback}),
+    )
+
+    print(f"✓ Audit result submitted and verified by readback")
+    print(f"  Task ID: {result.review_task_id}")
+    print(f"  Conclusion: {result.conclusion}")
+
+    if args.output:
+        Path(args.output).write_text(
+            json.dumps({"response": response, "readback": readback}, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        print(f"  Response saved to: {args.output}")
+
+    return 0
 
 
 def list_actions(args: argparse.Namespace) -> int:
@@ -1488,6 +1696,28 @@ def build_parser() -> argparse.ArgumentParser:
     source_attach_parser.add_argument("--output", default=None)
     source_attach_parser.set_defaults(func=source_attach_extraction)
 
+    source_related_parser = source_subparsers.add_parser(
+        "resolve-related",
+        help="Close a supplementary-material follow-up (resolved / not_applicable / unavailable) with evidence",
+    )
+    source_related_parser.add_argument("--review-id", required=True)
+    source_related_parser.add_argument("--batch-id", default=None)
+    source_related_parser.add_argument("--source-dir", required=True, help="Case source directory, e.g. source-001")
+    source_related_parser.add_argument("--reference", required=True, help="Follow-up reference text from the source manifest")
+    source_related_parser.add_argument("--status", required=True, choices=("resolved", "not_applicable", "unavailable"))
+    source_related_parser.add_argument("--judgment", required=True, help="Why the follow-up is closed")
+    source_related_parser.add_argument(
+        "--evidence-ref", action="append",
+        help="Case evidence reference for the obtained material (required for resolved; repeatable)",
+    )
+    source_related_parser.add_argument(
+        "--affected-field", action="append",
+        help="Claim field that depends on the unavailable material (required for unavailable; repeatable)",
+    )
+    source_related_parser.add_argument("--reviewer", default=None)
+    source_related_parser.add_argument("--output", default=None)
+    source_related_parser.set_defaults(func=source_resolve_related)
+
     source_claims_parser = source_subparsers.add_parser(
         "claims", help="Generate conservative source-check claims from a dataset JSON"
     )
@@ -1567,6 +1797,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Perform writes. Without this flag the command prepares payloads only.",
     )
+    pass_parser.add_argument(
+        "--human-confirmed-pass",
+        metavar="REVIEWER",
+        help=(
+            "Name of the human reviewer who judged this data as passing. Required for "
+            "--execute unless the current semantic-review report concludes 通过 with a "
+            "complete core review."
+        ),
+    )
     pass_parser.set_defaults(func=process_pass_flow)
 
     model_pass_parser = subparsers.add_parser(
@@ -1593,6 +1832,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--execute",
         action="store_true",
         help="Perform writes. Without this flag the command prepares payloads only.",
+    )
+    model_pass_parser.add_argument(
+        "--human-confirmed-pass",
+        metavar="REVIEWER",
+        help=(
+            "Name of the human reviewer who judged this data as passing. Required for "
+            "--execute unless the current semantic-review report concludes 通过 with a "
+            "complete core review."
+        ),
     )
     model_pass_parser.set_defaults(func=model_pass_flow)
 
@@ -1758,7 +2006,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Save audit result as a review comment draft without submitting",
     )
     draft_parser.add_argument("--result", required=True, help="Audit result JSON path or -")
-    draft_parser.add_argument("--review-id", help="Override review_task_id in the result JSON")
+    draft_parser.add_argument(
+        "--review-id",
+        help="Target review task id; must equal review_task_id in the result JSON",
+    )
     draft_parser.add_argument("--batch-id", help="Batch id for updating the local case")
     draft_parser.add_argument(
         "--account-role",
@@ -1806,6 +2057,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="member",
         help="Login account role for submitting the review result (default: member)",
     )
+    submit_parser.add_argument("--batch-id", help="Batch id of the local review case")
     submit_parser.set_defaults(func=submit_result)
 
     actions_parser = subparsers.add_parser(

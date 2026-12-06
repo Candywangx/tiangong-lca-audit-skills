@@ -31,8 +31,10 @@ cases/      本地真实案件，默认不提交
 
 ### 1. 首次准备
 
-复制 `.env.example` 为本地 `.env`，只在 `.env` 里填写真实配置；不要把 token 写进
-`.env.example`。
+仅在 `.env` 不存在时复制 `.env.example` 为本地 `.env`，只在 `.env` 里填写真实配置；
+保留已有配置，不要把 token 写进 `.env.example`。所有命令从本仓库根目录执行。
+更换 Agent 或电脑时，按 [环境启动与验证](docs/environment.md#更换-agent-后的启动与验证)
+核对配置并实测连接；本地 `check` 通过不代表平台连接可用。
 
 命令默认使用 `uv run`，这样会按 `pyproject.toml` 自动准备 `requests`、`pypdf` 等依赖，
 不依赖系统 Python 是否已安装项目包。

@@ -17,6 +17,7 @@ MODEL_COLUMNS = (
 SOURCE_COLUMNS = (
     "id,version,json,json_ordered,modified_at,state_code,rule_verification,user_id"
 )
+LINKED_DATASET_COLUMNS = "id,version,json,modified_at,state_code"
 
 
 class DatasetAPI:
@@ -110,6 +111,27 @@ class DatasetAPI:
             version_label = f" {version}" if version else ""
             raise TiangongAPIError(f"source dataset not found: {source_id}{version_label}")
         return rows[0]
+
+    def _exact_version_row(self, table: str, dataset_id: str, version: str) -> dict[str, Any] | None:
+        """Read one row by exact UUID and version; None means the platform has no such row."""
+        if not dataset_id or not version:
+            raise ValueError(f"{table} lookup requires both UUID and version")
+        rows = self.client.select(
+            table,
+            columns=LINKED_DATASET_COLUMNS,
+            filters={"id": f"eq.{dataset_id}", "version": f"eq.{version}"},
+            limit=1,
+        )
+        return rows[0] if rows else None
+
+    def get_flow(self, flow_id: str, version: str) -> dict[str, Any] | None:
+        return self._exact_version_row("flows", flow_id, version)
+
+    def get_flow_property(self, property_id: str, version: str) -> dict[str, Any] | None:
+        return self._exact_version_row("flowproperties", property_id, version)
+
+    def get_unit_group(self, unit_group_id: str, version: str) -> dict[str, Any] | None:
+        return self._exact_version_row("unitgroups", unit_group_id, version)
 
     def resolve_dataset(self, dataset_id: str, version: str) -> dict[str, Any]:
         """Identify a task dataset and return its platform payload."""

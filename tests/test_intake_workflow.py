@@ -346,3 +346,89 @@ def test_model_intake_materializes_linked_process_evidence(tmp_path):
     assert (case_dir / "snapshots/model-linked-process-refs.json").exists()
     assert list((case_dir / "snapshots/linked-processes").glob("*.json"))
     assert list((case_dir / "precheck/linked-processes").glob("*.precheck.json"))
+
+
+def test_reintake_with_changed_content_archives_stale_review(tmp_path):
+    store = CaseStore(tmp_path / "cases")
+    first = intake_review("review-1", root=tmp_path, account_role="member", batch_id="batch-1",
+                          case_store=store, client=FakePlatformClient())
+    case_dir = tmp_path / "cases" / first["case_dir"]
+    template = json.loads((case_dir / "agent-review/agent-findings.template.json").read_text(encoding="utf-8"))
+    assert template["dataset_version"] == "01.01.000"
+    assert template["dataset_snapshot_sha256"] == first["dataset_snapshot_sha256"]
+    (case_dir / "agent-review/agent-findings.json").write_text(json.dumps(template), encoding="utf-8")
+    (case_dir / "source-checks/checks.json").write_text("[]", encoding="utf-8")
+
+    # Same content: nothing is archived.
+    again = intake_review("review-1", root=tmp_path, account_role="member", batch_id="batch-1",
+                          case_store=store, client=FakePlatformClient())
+    assert again["archived_stale_review"] is None
+    assert (case_dir / "agent-review/agent-findings.json").exists()
+
+    class ChangedClient(FakePlatformClient):
+        def select(self, table, **kwargs):
+            rows = super().select(table, **kwargs)
+            if table == "processes" and rows:
+                rows[0]["json"]["processDataSet"]["processInformation"]["time"]["referenceYear"] = "2022"
+            return rows
+
+    changed = intake_review("review-1", root=tmp_path, account_role="member", batch_id="batch-1",
+                            case_store=store, client=ChangedClient())
+    archived = changed["archived_stale_review"]
+    assert archived is not None
+    assert set(archived["archived"]) == {"agent-review/agent-findings.json", "source-checks/checks.json"}
+    assert not (case_dir / "agent-review/agent-findings.json").exists()
+    history = tmp_path / "cases" / archived["history_dir"]
+    assert (history / "agent-review/agent-findings.json").exists()
+    assert json.loads((history / "reason.json").read_text(encoding="utf-8"))["new_snapshot_sha256"] == changed["dataset_snapshot_sha256"]
+    manifest = store.get_case("review-1", batch_id="batch-1")
+    assert manifest.steps["agent_reviewed"] is False
+    assert manifest.steps["reported"] is False
+
+
+def test_intake_fetches_exact_version_flows_for_exchange_evidence(tmp_path):
+    flow = {"id": "flow-1", "version": "01.00.001", "json": {"flowDataSet": {
+        "flowInformation": {
+            "dataSetInformation": {"common:UUID": "flow-1",
+                                   "classificationInformation": {"common:classification": {"common:class": {"@level": "0", "#text": "硅材料"}}}},
+            "quantitativeReference": {"referenceToReferenceFlowProperty": "0"},
+        },
+        "modellingAndValidation": {"LCIMethod": {"typeOfDataSet": "Product flow"}},
+        "administrativeInformation": {"publicationAndOwnership": {"common:dataSetVersion": "01.00.001"}},
+        "flowProperties": {"flowProperty": {"@dataSetInternalID": "0",
+            "referenceToFlowPropertyDataSet": {"@refObjectId": "mass", "@version": "03.00.003"}}},
+    }}}
+    flow_property = {"id": "mass", "version": "03.00.003", "json": {"flowPropertyDataSet": {
+        "flowPropertiesInformation": {"quantitativeReference": {
+            "referenceToReferenceUnitGroup": {"@refObjectId": "mass-units", "@version": "03.00.003"}}}}}}
+    unit_group = {"id": "mass-units", "version": "03.00.003", "json": {"unitGroupDataSet": {
+        "unitGroupInformation": {"quantitativeReference": {"referenceToReferenceUnit": "0"}},
+        "units": {"unit": {"@dataSetInternalID": "0", "name": "kg"}}}}}
+
+    class FlowClient(FakePlatformClient):
+        def select(self, table, **kwargs):
+            if table in {"flows", "flowproperties", "unitgroups"}:
+                return [{"flows": flow, "flowproperties": flow_property, "unitgroups": unit_group}[table]]
+            rows = super().select(table, **kwargs)
+            if table == "processes" and rows:
+                rows[0]["json"]["processDataSet"]["exchanges"] = {"exchange": {
+                    "@dataSetInternalID": "1", "exchangeDirection": "Output", "meanAmount": "1",
+                    "referenceToFlowDataSet": {"@refObjectId": "flow-1", "@version": "01.00.001"},
+                }}
+            return rows
+
+    store = CaseStore(tmp_path / "cases")
+    summary = intake_review("review-1", root=tmp_path, account_role="member", batch_id="batch-1",
+                            case_store=store, client=FlowClient())
+
+    assert summary["linked_flow_summary"]["status_counts"] == {"fetched": 1}
+    case_dir = tmp_path / "cases" / summary["case_dir"]
+    normalized = json.loads((case_dir / "snapshots/dataset.normalized.json").read_text(encoding="utf-8"))
+    exchange = normalized["exchanges"]["outputs"][0]
+    assert exchange["reference_unit"]["raw"] == "kg"
+    assert exchange["flow_type"] == "Product flow"
+    precheck = json.loads((case_dir / "precheck/precheck.json").read_text(encoding="utf-8"))
+    assert not any(item["rule_id"] == "process.flow.version_identity" for item in precheck["findings"])
+    # The raw snapshot stays exactly as the platform returned it.
+    raw = json.loads((case_dir / "snapshots/dataset.raw.json").read_text(encoding="utf-8"))
+    assert "flowDataSet" not in raw["processDataSet"]["exchanges"]["exchange"]

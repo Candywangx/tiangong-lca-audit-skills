@@ -12,10 +12,16 @@ from tiangong_audit.contracts.agent_review import (
     admit_agent_findings,
 )
 from tiangong_audit.contracts.evidence_ref import EvidenceReferenceError, resolve_evidence_ref
+from tiangong_audit.contracts.related_artifact import (
+    RELATED_ARTIFACTS_RELATIVE_PATH,
+    related_artifact_key,
+    resolution_errors,
+)
 from tiangong_audit.contracts.source_check import source_check_errors
 from tiangong_audit.report.markdown import render_platform_return_opinion
 from .title_duplicate import require_title_duplicate_clearance
 from .model_review import dataset_snapshot_sha256, process_snapshot_identity, review_model
+from .source import EXTRACTION_BUNDLE_FILES
 
 
 SEMANTIC_REVIEW_SCHEMA_VERSION = "tiangong-audit-semantic-review-v1"
@@ -118,12 +124,14 @@ def semantic_review(
     agent_review = context["agent_review"]
     references_used = _reference_manifest_from_bundle(context["references"])
     rules_used = _rule_manifest_from_bundle(context["rules"])
+    snapshot_sha256 = dataset_snapshot_sha256(context["dataset_raw"])
     agent_findings, agent_review_summary = _agent_review_findings(
         agent_review,
         agent_review_present=context["agent_review_present"],
         dataset_type=dataset_type,
         rules_dir=rules_dir, case_root=case_root,
         expected_review_id=manifest.review_id, expected_dataset_id=manifest.dataset_id,
+        expected_version=manifest.version, expected_snapshot_sha256=snapshot_sha256,
     )
     findings = [
         _normalize_precheck_finding(item, index=index)
@@ -134,7 +142,7 @@ def semantic_review(
     findings.extend(agent_findings)
     source_findings = _source_findings(
         source_checks, source_artifacts, source_documents,
-        reviewed_findings=agent_findings,
+        reviewed_findings=agent_findings, case_root=case_root,
     )
     findings.extend(source_findings)
     findings.extend(
@@ -145,6 +153,7 @@ def semantic_review(
             agent_review=agent_review if isinstance(agent_review, dict) else {},
         )
     )
+    findings.extend(_extraction_fidelity_findings(source_artifacts))
     findings.extend(_input_gap_findings(case_root, precheck, source_checks, dataset_type))
     findings.extend(_semantic_context_findings(context))
     model_review_summary = None
@@ -171,15 +180,18 @@ def semantic_review(
         agent_review_summary=agent_review_summary,
         source_checks=source_checks,
         source_checks_valid=not source_admission_findings,
+        source_consistency=source_consistency,
+        findings=findings,
     )
     if model_review_summary is not None:
         if (agent_review_summary.get("verdict_counts", {}).get("cannot_judge")
                 or source_consistency.get("conclusion") in {"未核验", "证据不足", "需人工确认", "未完全证实"}
-                or any(item.get("rule_id") in {"source.core_claim.unverified", "source.document.truncated_context"} for item in findings)):
+                or bool(audit_completeness.get("core_gaps"))):
             model_review_summary["complete"] = False
         audit_completeness["model"] = model_review_summary
         if not model_review_summary["complete"]:
             audit_completeness["complete"] = False
+            audit_completeness["core_review_complete"] = False
             audit_completeness["missing"].append("model_full_review_incomplete")
     conclusion = _reconcile_conclusion(
         _conclusion(summary),
@@ -200,7 +212,7 @@ def semantic_review(
         "dataset_type": dataset_type or "unknown",
         "dataset": dataset,
         "audit_scope": model_review_summary["audit_scope"] if model_review_summary else "full-lca-semantic-review",
-        "dataset_snapshot_sha256": dataset_snapshot_sha256(context["dataset_raw"]),
+        "dataset_snapshot_sha256": snapshot_sha256,
         "input_sufficiency": _input_sufficiency(summary),
         "conclusion": conclusion,
         "platform_conclusion": platform_conclusion,
@@ -235,8 +247,10 @@ def semantic_review(
     _write_json(platform_json, platform_result)
 
     audit_inputs_complete = bool(audit_completeness.get("complete"))
-    if not _has_platform_write(manifest) and audit_inputs_complete:
-        manifest.status = "reported"
+    if not _has_platform_write(manifest):
+        # "reported" means the core audit is done; a report with open core
+        # gaps is tracked separately so it is not mistaken for finished work.
+        manifest.status = "reported" if audit_inputs_complete else "reported_incomplete"
     manifest.conclusion = platform_conclusion
     manifest.report = _case_path_label(platform_json, root)
     manifest.set_step("semantic_reviewed", True)
@@ -303,7 +317,8 @@ def render_semantic_review(result: dict[str, Any]) -> str:
         f"- 是否存在 / 是否通过契约校验：{result['agent_review'].get('present')} / {result['agent_review'].get('valid')}",
         f"- 必审规则覆盖：{result['agent_review'].get('required_covered', 0)} / {result['agent_review'].get('required_total', 0)}",
         f"- 结论分布：{json.dumps(result['agent_review'].get('verdict_counts', {}), ensure_ascii=False, sort_keys=True)}",
-        f"- 审核输入完整性：{'完整' if result['audit_completeness'].get('complete') else '不完整：' + '、'.join(result['audit_completeness'].get('missing', []))}",
+        f"- 审核输入完整性：{'完整' if result['audit_completeness'].get('report_inputs_complete', result['audit_completeness'].get('complete')) else '不完整'}",
+        f"- 核心审核完成度：{'已完成' if result['audit_completeness'].get('complete') else '未完成：' + '、'.join(result['audit_completeness'].get('missing', []))}",
         "",
         "### Source 核验范围",
         "",
@@ -462,7 +477,8 @@ def _normalize_precheck_finding(item: dict[str, Any], *, index: int = 0) -> dict
         "suggestion": str(item.get("suggestion") or ""),
         "source": "precheck",
         "finding_ref": {"path": "precheck/precheck.json", "pointer": f"/findings/{index}"},
-        **({"platform_actionable": False} if not item.get("severity") else {}),
+        **({"platform_actionable": False}
+           if not item.get("severity") or item.get("platform_actionable") is False else {}),
     }
 
 
@@ -475,6 +491,8 @@ def _agent_review_findings(
     case_root: Path | None = None,
     expected_review_id: str | None = None,
     expected_dataset_id: str | None = None,
+    expected_version: str | None = None,
+    expected_snapshot_sha256: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Turn the Agent's rule reviews into first-class findings plus a summary."""
 
@@ -507,7 +525,7 @@ def _agent_review_findings(
         }
         return [finding], summary
 
-    admission = admit_agent_findings(agent_review, dataset_type=dataset_type, rules_dir=rules_dir, case_root=case_root, expected_review_id=expected_review_id, expected_dataset_id=expected_dataset_id)
+    admission = admit_agent_findings(agent_review, dataset_type=dataset_type, rules_dir=rules_dir, case_root=case_root, expected_review_id=expected_review_id, expected_dataset_id=expected_dataset_id, expected_version=expected_version, expected_snapshot_sha256=expected_snapshot_sha256)
     errors = admission.errors
     agent_review = agent_review if isinstance(agent_review, dict) else {}
     missing = admission.missing_required_rule_ids
@@ -737,13 +755,113 @@ def _path_acknowledged(doc_path: str, read_paths: list[str]) -> bool:
                for path in read_paths)
 
 
+HIGH_FIDELITY_EXTRACTION_METHOD = "document-granular-decompose"
+RICH_DOCUMENT_SUFFIXES = frozenset({
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".gif", ".webp",
+})
+RICH_CONTENT_TYPE_PREFIXES = (
+    "application/pdf", "image/", "application/msword", "application/vnd.ms-",
+    "application/vnd.openxmlformats-officedocument",
+)
+
+
+def _requires_high_fidelity(artifact: dict[str, Any]) -> bool:
+    """PDF, Office, image material; decided only from recorded file evidence."""
+    suffix = Path(str(artifact.get("file_path") or "")).suffix.lower()
+    content_type = str(artifact.get("content_type") or "").lower().split(";")[0].strip()
+    return suffix in RICH_DOCUMENT_SUFFIXES or content_type.startswith(RICH_CONTENT_TYPE_PREFIXES)
+
+
+def _high_fidelity_gaps(artifact: dict[str, Any]) -> list[str]:
+    """Why the canonical extracted text is not a verified high-fidelity parse.
+
+    The method label alone is free text, so the retained parser bundle and its
+    hashes must also be present and match the canonical extracted.md.
+    """
+    method = str(artifact.get("extraction_method") or "")
+    if method != HIGH_FIDELITY_EXTRACTION_METHOD:
+        return [f"抽取方式为 {method or '基础文本抽取'}"]
+    bundle = artifact.get("extraction_bundle")
+    files = bundle.get("files") if isinstance(bundle, dict) else None
+    if not isinstance(files, dict):
+        return ["缺少高保真解析证据包（extraction_bundle）"]
+    source_dir = Path(str(artifact.get("_manifest_path") or "")).parent
+    gaps = []
+    for name in EXTRACTION_BUNDLE_FILES:
+        entry = files.get(name)
+        if not isinstance(entry, dict) or not entry.get("path") or not entry.get("sha256"):
+            gaps.append(f"证据包缺少 {name}")
+            continue
+        path = source_dir / str(entry["path"])
+        try:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            gaps.append(f"证据包文件不可读：{entry['path']}")
+            continue
+        if digest != entry["sha256"]:
+            gaps.append(f"证据包文件哈希不一致：{entry['path']}")
+    canonical = source_dir / str(artifact.get("extracted_text_path") or "extracted.md")
+    expected = (files.get("extracted.md") or {}).get("sha256") if isinstance(files.get("extracted.md"), dict) else None
+    try:
+        if expected and hashlib.sha256(canonical.read_bytes()).hexdigest() != expected:
+            gaps.append("当前 extracted.md 与证据包中的解析结果不一致")
+    except OSError:
+        gaps.append("当前 extracted.md 不可读")
+    return gaps
+
+
+def _extraction_fidelity_findings(source_artifacts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    findings = []
+    for artifact in source_artifacts:
+        if str(artifact.get("status") or "") != "extracted" or not _requires_high_fidelity(artifact):
+            continue
+        gaps = _high_fidelity_gaps(artifact)
+        if not gaps:
+            continue
+        ref = dict(artifact.get("ref") or {})
+        source_id = ref.get("source_id") or ref.get("label") or ref.get("uri") or "-"
+        source_dir = Path(str(artifact.get("_manifest_path") or "")).parent.name
+        findings.append(
+            {
+                "rule_id": "source.document.basic_extraction_only",
+                "severity": "manual_review",
+                "location": f"Source 文档 / {source_id}",
+                "evidence": (
+                    f"sources/{source_dir} 为 PDF、Office 或图片类材料，但{'；'.join(gaps)}。"
+                ),
+                "judgment": (
+                    "基础抽取文本不能作为此类材料的唯一最终证据，表格、数值、单位和页码可能缺失或错位；"
+                    "在完成高保真解析前，来源核验不能视为完整。"
+                ),
+                "impact": _impact("manual_review"),
+                "suggestion": (
+                    "用 skill/document-granular-decompose 高保真解析该来源，并以 "
+                    "`source attach-extraction --extraction-dir` 回填完整证据包后复核相关字段。"
+                ),
+                "source": "sources/*/manifest.json",
+            }
+        )
+    return findings
+
+
 
 def _audit_completeness(
     *,
     agent_review_summary: dict[str, Any],
     source_checks: list[dict[str, Any]],
     source_checks_valid: bool = True,
+    source_consistency: dict[str, Any] | None = None,
+    findings: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    """Separate "report inputs exist" from "the core audit is actually done".
+
+    ``complete`` (alias ``core_review_complete``) is only true when the Agent
+    review and source checks are valid *and* no unresolved core evidence gap,
+    ``cannot_judge`` rule, unconfirmed source limit, ``input_gap`` or
+    ``manual_review`` item remains. Verified ``blocking``/``advisory`` findings
+    do not make the audit incomplete.
+    """
     agent_ok = bool(agent_review_summary.get("valid"))
     source_checks_present = bool(source_checks)
     missing: list[str] = []
@@ -755,13 +873,71 @@ def _audit_completeness(
         missing.append("source_checks_missing")
     if not source_checks_valid:
         missing.append("source_checks_invalid")
+    report_inputs_complete = agent_ok and source_checks_present and source_checks_valid
+
+    finding_list = list(findings or [])
+    present_rules = {str(item.get("rule_id") or "") for item in finding_list}
+    core_gaps = [
+        gap for gap, rule_ids in CORE_REVIEW_GAPS
+        if present_rules & rule_ids
+    ]
+    if int((agent_review_summary.get("verdict_counts") or {}).get("cannot_judge") or 0) > 0:
+        core_gaps.append("agent_rules_cannot_judge")
+    sc = source_consistency or {}
+    sc_counts = sc.get("check_status_counts") or {}
+    if (
+        str(sc.get("conclusion") or "") in {"未核验", "证据不足", "需人工确认", "未完全证实"}
+        or int(sc_counts.get("ambiguous") or 0) > 0
+        or int(sc_counts.get("not_found") or 0) > 0
+    ):
+        core_gaps.append("source_verification_incomplete")
+
+    unclassified = [
+        item for item in finding_list
+        if str(item.get("rule_id") or "") not in _CLASSIFIED_GAP_RULES
+        and item.get("verdict") != "cannot_judge"
+    ]
+    if any(item.get("severity") == "input_gap" for item in unclassified):
+        core_gaps.append("input_gap_unresolved")
+    if any(item.get("severity") == "manual_review" for item in unclassified):
+        core_gaps.append("manual_review_unresolved")
+
+    missing.extend(core_gaps)
+    complete = report_inputs_complete and not core_gaps
     return {
-        "complete": agent_ok and source_checks_present and source_checks_valid,
+        "complete": complete,
+        "core_review_complete": complete,
+        "report_inputs_complete": report_inputs_complete,
+        "core_gaps": core_gaps,
         "source_checks_valid": source_checks_valid,
         "agent_review_valid": agent_ok,
         "source_checks_present": source_checks_present,
         "missing": missing,
     }
+
+
+# Findings that mean core evidence has not been examined yet (as opposed to a
+# reviewed problem in the dataset). Any of them keeps the core review open.
+CORE_REVIEW_GAPS: tuple[tuple[str, frozenset[str]], ...] = (
+    ("core_claims_unverified", frozenset({"source.core_claim.unverified"})),
+    ("source_document_not_fully_read", frozenset({"source.document.truncated_context"})),
+    ("high_fidelity_extraction_missing", frozenset({"source.document.basic_extraction_only"})),
+    ("related_artifacts_open", frozenset({
+        "source.related_artifact.requires_followup",
+        "source.related_artifact.resolution_invalid",
+    })),
+    ("related_artifacts_unavailable", frozenset({"source.related_artifact.unavailable"})),
+    ("flow_evidence_missing", frozenset({"process.flow.version_identity"})),
+)
+_CLASSIFIED_GAP_RULES: frozenset[str] = frozenset({
+    "semantic.agent_review.missing",
+    "semantic.agent_review.invalid",
+    "semantic.agent_review.incomplete",
+    "semantic.source_checks.missing",
+    "semantic.source_checks.invalid",
+    "source.check.ambiguous",
+    "source.artifact.unavailable",
+}).union(*(rules for _, rules in CORE_REVIEW_GAPS))
 
 
 def _reconcile_conclusion(
@@ -818,6 +994,7 @@ def _source_findings(
     source_documents: list[dict[str, Any]],
     *,
     reviewed_findings: list[dict[str, Any]] | None = None,
+    case_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     documents_by_source = {
@@ -878,25 +1055,7 @@ def _source_findings(
                 "source": "sources/*/manifest.json",
             }
         )
-    for artifact in source_artifacts:
-        ref = dict(artifact.get("ref") or {})
-        source_id = ref.get("source_id") or ref.get("label") or ref.get("uri") or "-"
-        for requirement in artifact.get("related_artifact_requirements") or []:
-            reference = str(requirement.get("reference") or "supplementary material")
-            action = str(requirement.get("action") or "")
-            findings.append(
-                {
-                    "rule_id": "source.related_artifact.requires_followup",
-                    "severity": "manual_review",
-                    "location": f"Source 补充材料 / {source_id}",
-                    "evidence": f"已下载 source 文本引用了“{reference}”，当前 case 需确认该补充材料是否已取得并纳入核验。",
-                    "judgment": "若字段事实依赖该补充表、附录或 source table，不能仅凭主文 PDF 判定 source 已支持。",
-                    "impact": _impact("manual_review"),
-                    "suggestion": action
-                    or "补充下载相关材料；无法取得时，将受影响字段标为 ambiguous 或 source_unavailable。",
-                    "source": "sources/*/manifest.json",
-                }
-            )
+    findings.extend(_related_artifact_findings(source_artifacts, case_root=case_root))
     for artifact in source_artifacts:
         status = str(artifact.get("status") or "")
         if status != "extracted":
@@ -913,6 +1072,75 @@ def _source_findings(
                     "judgment": "无法把 source 抽取文本纳入正式语义审核上下文。",
                     "impact": _impact("input_gap"),
                     "suggestion": "重新抽取 source 文本，或补充可读取的 source 摘录和页码证据。",
+                    "source": "sources/*/manifest.json",
+                }
+            )
+    return findings
+
+
+def _related_artifact_findings(
+    source_artifacts: list[dict[str, Any]],
+    *,
+    case_root: Path | None,
+) -> list[dict[str, Any]]:
+    """Open supplementary-material follow-ups, honoring evidenced closures."""
+
+    resolutions: dict[tuple[str, str], dict[str, Any]] = {}
+    findings: list[dict[str, Any]] = []
+    path = (case_root / RELATED_ARTIFACTS_RELATIVE_PATH) if case_root is not None else None
+    if path is not None and path.exists():
+        payload = _read_optional_json(path, default={})
+        items = payload.get("items") if isinstance(payload, dict) else None
+        for index, item in enumerate(items if isinstance(items, list) else []):
+            errors = resolution_errors(item, case_root=case_root)
+            if errors:
+                findings.append({
+                    "rule_id": "source.related_artifact.resolution_invalid",
+                    "severity": "input_gap",
+                    "location": f"{RELATED_ARTIFACTS_RELATIVE_PATH}#/items/{index}",
+                    "evidence": "; ".join(errors),
+                    "judgment": "补充材料关闭记录不满足证据要求，不能据此关闭追踪项。",
+                    "impact": _impact("input_gap"),
+                    "suggestion": "补齐关闭依据（取得材料的证据引用、不适用理由或受影响字段）后重新运行 semantic-review。",
+                    "source": "semantic-review",
+                })
+                continue
+            resolutions[related_artifact_key(item["source_dir"], item["reference"])] = item
+
+    for artifact in source_artifacts:
+        ref = dict(artifact.get("ref") or {})
+        source_id = ref.get("source_id") or ref.get("label") or ref.get("uri") or "-"
+        source_dir = Path(str(artifact.get("_manifest_path") or "")).parent.name
+        for requirement in artifact.get("related_artifact_requirements") or []:
+            reference = str(requirement.get("reference") or "supplementary material")
+            resolution = resolutions.get(related_artifact_key(source_dir, reference))
+            status = (resolution or {}).get("status")
+            if status in {"resolved", "not_applicable"}:
+                continue
+            if status == "unavailable":
+                fields = "、".join(resolution["affected_fields"])
+                findings.append({
+                    "rule_id": "source.related_artifact.unavailable",
+                    "severity": "input_gap",
+                    "location": f"Source 补充材料 / {source_id}",
+                    "evidence": f"来源引用的“{reference}”无法取得；受影响字段：{fields}。{resolution['judgment']}",
+                    "judgment": "依赖该补充材料的字段不能判定为已由来源支持。",
+                    "impact": _impact("input_gap"),
+                    "suggestion": f"补充“{reference}”，或在数据集中说明 {fields} 的数据来源和处理过程。",
+                    "source": RELATED_ARTIFACTS_RELATIVE_PATH,
+                })
+                continue
+            action = str(requirement.get("action") or "")
+            findings.append(
+                {
+                    "rule_id": "source.related_artifact.requires_followup",
+                    "severity": "manual_review",
+                    "location": f"Source 补充材料 / {source_id}",
+                    "evidence": f"已下载 source 文本引用了“{reference}”，当前 case 需确认该补充材料是否已取得并纳入核验。",
+                    "judgment": "若字段事实依赖该补充表、附录或 source table，不能仅凭主文 PDF 判定 source 已支持。",
+                    "impact": _impact("manual_review"),
+                    "suggestion": action
+                    or "补充下载相关材料；无法取得时，将受影响字段标为 ambiguous 或 source_unavailable。",
                     "source": "sources/*/manifest.json",
                 }
             )
@@ -1233,13 +1461,15 @@ def _dataset_identity(manifest: Any, precheck: dict[str, Any]) -> dict[str, Any]
     }
 
 
-def _platform_result(result: dict[str, Any]) -> dict[str, Any]:
+def build_platform_result(result: dict[str, Any]) -> dict[str, Any]:
+    """Derive the canonical platform-write payload from a semantic-review report."""
     return {
         "schema_version": PLATFORM_RESULT_SCHEMA_VERSION,
         "review_task_id": result["review_task_id"],
         "dataset_id": result["dataset_id"],
         "dataset_type": result["dataset_type"],
         "version": result["version"],
+        "dataset_snapshot_sha256": result["dataset_snapshot_sha256"],
         "conclusion": result["platform_conclusion"],
         "summary": {
             "conclusion_zh": result["conclusion"],
@@ -1267,6 +1497,9 @@ def _platform_result(result: dict[str, Any]) -> dict[str, Any]:
         ],
         "auditor_notes": render_platform_return_opinion(result),
     }
+
+
+_platform_result = build_platform_result
 
 
 def _semantic_context_summary(context: dict[str, Any]) -> dict[str, Any]:

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 import json
 from pathlib import Path
 import re
@@ -14,6 +14,8 @@ from tiangong_audit.report.markdown import render_findings
 from tiangong_audit.rule_engine import load_skill_guardrails, run_deterministic_checks
 from tiangong_audit.sources import generate_source_claims
 
+from .linked_flows import LINKED_FLOWS_RELATIVE_PATH, LinkedFlowResolver
+from .model_review import dataset_snapshot_sha256
 from .source import fetch_sources
 from .title_duplicate import (
     CHECK_RELATIVE_PATH,
@@ -76,6 +78,14 @@ def intake_review(
     case_root = root / "cases" / manifest.case_dir
     snapshots = case_root / "snapshots"
     snapshots.mkdir(parents=True, exist_ok=True)
+    snapshot_sha256 = dataset_snapshot_sha256(dataset_payload)
+    archived = _archive_stale_review_artifacts(
+        case_root,
+        manifest,
+        root=root,
+        new_version=version,
+        new_snapshot_sha256=snapshot_sha256,
+    )
     _write_json(snapshots / "review-task.json", task)
     _write_json(snapshots / "dataset-row.json", dataset_row)
     _write_json(snapshots / "dataset.raw.json", dataset_payload)
@@ -129,8 +139,10 @@ def intake_review(
     guardrails = load_skill_guardrails(root)
     precheck_summary: dict[str, Any] | None = None
     model_evidence_summary: dict[str, Any] | None = None
+    flow_resolver = LinkedFlowResolver(dataset_api, case_root=case_root, root=root)
+    linked_flows = flow_resolver.resolve(dataset_payload) if dataset_type == "process" else {}
     try:
-        normalized = normalize_dataset(dataset_payload)
+        normalized = normalize_dataset(dataset_payload, linked_flows=linked_flows)
     except ValueError:
         normalized = None
     if normalized:
@@ -157,11 +169,14 @@ def intake_review(
             case_root=case_root,
             root=root,
             guardrails=guardrails,
+            flow_resolver=flow_resolver,
         )
         manifest.artifacts["model_linked_process_refs"] = _case_path_label(
             case_root / "snapshots" / "model-linked-process-refs.json",
             root,
         )
+    linked_flow_summary = flow_resolver.write_index()
+    manifest.artifacts["linked_flows"] = _case_path_label(case_root / LINKED_FLOWS_RELATIVE_PATH, root)
 
     agent_review_dir = case_root / "agent-review"
     agent_review_dir.mkdir(parents=True, exist_ok=True)
@@ -172,6 +187,8 @@ def intake_review(
             review_id=review_id,
             dataset_id=dataset_id,
             dataset_type=dataset_type,
+            dataset_version=version,
+            dataset_snapshot_sha256=snapshot_sha256,
         ),
     )
     manifest.artifacts["agent_findings_template"] = _case_path_label(template_path, root)
@@ -206,8 +223,78 @@ def intake_review(
         "check_count": source_summary.get("check_count", 0),
         "precheck_summary": precheck_summary,
         "model_evidence_summary": model_evidence_summary,
+        "linked_flow_summary": linked_flow_summary,
+        "dataset_snapshot_sha256": snapshot_sha256,
+        "archived_stale_review": archived,
         "artifacts": dict(manifest.artifacts),
     }
+
+
+# Judgments, field checks, authored opinions and reports are bound to the
+# dataset content they were made against. When a re-intake brings different
+# content, they move to history/ (kept for traceability) and must be redone.
+STALE_REVIEW_PATHS = (
+    "agent-review/agent-findings.json",
+    "agent-review/platform-opinions.json",
+    "source-checks/checks.json",
+    "source-checks/related-artifacts.json",
+    "reports",
+)
+STALE_REVIEW_STEPS = ("source_verified", "agent_reviewed", "semantic_reviewed", "reported")
+
+
+def _archive_stale_review_artifacts(
+    case_root: Path,
+    manifest: Any,
+    *,
+    root: Path,
+    new_version: str,
+    new_snapshot_sha256: str,
+) -> dict[str, Any] | None:
+    raw_path = case_root / "snapshots" / "dataset.raw.json"
+    if not raw_path.exists():
+        return None
+    try:
+        previous_payload = json.loads(raw_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        previous_payload = None
+    previous_sha256 = dataset_snapshot_sha256(previous_payload) if isinstance(previous_payload, dict) else ""
+    if previous_sha256 == new_snapshot_sha256 and manifest.version == new_version:
+        return None
+    present = [
+        relative for relative in STALE_REVIEW_PATHS
+        if (path := case_root / relative).is_file()
+        or (path.is_dir() and any(item.is_file() for item in path.rglob("*")))
+    ]
+    if not present:
+        return None
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    history_dir = case_root / "history" / f"stale-{stamp}"
+    for relative in present:
+        target = history_dir / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        (case_root / relative).rename(target)
+    _write_json(history_dir / "reason.json", {
+        "reason": "dataset snapshot changed on re-intake",
+        "previous_version": manifest.version,
+        "previous_snapshot_sha256": previous_sha256,
+        "new_version": new_version,
+        "new_snapshot_sha256": new_snapshot_sha256,
+        "archived": present,
+    })
+    for step in STALE_REVIEW_STEPS:
+        manifest.set_step(step, False)
+    manifest.conclusion = ""
+    manifest.report = ""
+    for key in ("semantic_context", "semantic_review", "semantic_review_markdown", "audit_result_platform"):
+        manifest.artifacts.pop(key, None)
+    label = _case_path_label(history_dir, root)
+    manifest.artifacts["stale_review_history"] = label
+    manifest.notes.append(
+        f"{stamp}: dataset snapshot changed ({previous_sha256[:12] or 'unknown'} -> "
+        f"{new_snapshot_sha256[:12]}); archived stale review artifacts to {label}"
+    )
+    return {"history_dir": label, "archived": present}
 
 
 def _get_or_create_case(
@@ -286,6 +373,7 @@ def _materialize_model_linked_processes(
     case_root: Path,
     root: Path,
     guardrails: dict[str, Any] | None = None,
+    flow_resolver: LinkedFlowResolver | None = None,
 ) -> dict[str, Any]:
     refs = _resolve_model_process_refs(payload)
     snapshots = case_root / "snapshots"
@@ -312,7 +400,9 @@ def _materialize_model_linked_processes(
         _write_json(target, row)
         fetched.append({"process_id": process_id, "version": version, "path": _case_path_label(target, root)})
         try:
-            normalized = normalize_dataset(_dataset_payload(row))
+            linked_payload = _dataset_payload(row)
+            linked_flows = flow_resolver.resolve(linked_payload) if flow_resolver else None
+            normalized = normalize_dataset(linked_payload, linked_flows=linked_flows)
             if normalized.get("dataset_type") == "process":
                 precheck = run_deterministic_checks(normalized, guardrails=guardrails)
                 precheck["linked_process_ref"] = ref

@@ -76,7 +76,8 @@ def case(tmp_path, raw=None):
     (target / 'sources/source-001/extracted.md').write_text('# Page 1\n产品模型与关联生产过程。')
     write(target / 'source-checks/checks.json', [{'field': 'dataset.name.zh', 'dataset_value': '产品模型',
         'status': 'matched', 'source_ref_id': 's1', 'evidence': '产品模型', 'page': 1}])
-    agent = new_agent_findings_template(review_id='model-review', dataset_id='m1', dataset_type='model')
+    agent = new_agent_findings_template(review_id='model-review', dataset_id='m1', dataset_type='model',
+        dataset_version=VERSION, dataset_snapshot_sha256=digest(raw or model_raw()))
     agent['reviewed_by'] = 'agent'
     for review in agent['rule_reviews']:
         review.update(verdict='pass', evidence='模型目标、结构和过程报告可核对。', judgment='逐项核查一致。', evidence_refs=['snapshots/dataset.raw.json'])
@@ -94,6 +95,12 @@ def save_model(target, raw):
     write(target / 'snapshots/dataset-row.json', row)
     write(target / 'snapshots/title-duplicate-check.json', check_title_duplicates(row, 'model', API()))
     write(target / 'snapshots/model-linked-process-refs.json', [{'process_id': 'p1', 'version': VERSION}])
+    agent_path = target / 'agent-review/agent-findings.json'
+    if agent_path.exists():
+        # The Agent re-reviews the replaced snapshot in these scenarios.
+        agent = json.loads(agent_path.read_text())
+        agent['dataset_snapshot_sha256'] = digest(raw)
+        write(agent_path, agent)
 
 
 def install_process(target, process_id='p1'):

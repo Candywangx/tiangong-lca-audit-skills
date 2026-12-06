@@ -5,8 +5,12 @@ import zipfile
 from datetime import date
 from pathlib import Path
 
+import pytest
+
+from tiangong_audit.integrations.tiangong_api import DatasetType
 from tiangong_audit.process_pass_flow import (
     ModelPassWorkflow,
+    ProcessPassFlowError,
     ProcessPassWorkflow,
     build_pass_compliance_declarations,
     normalize_scope_name_en,
@@ -279,3 +283,40 @@ def test_process_pass_english_scope_follows_dataset_type():
     )
     assert normalize_scope_name_en("Unit process, black box") == "unit process, black box"
     assert normalize_scope_name_en("Partly terminated system") == "partly terminated system"
+
+
+@pytest.mark.parametrize("field, value, message", [
+    ("version", "01.02.000", "identity"),
+    ("dataset_snapshot_sha256", "0" * 64, "content changed"),
+])
+def test_pass_workflow_stops_before_writes_when_platform_differs_from_audited_case(tmp_path, field, value, message):
+    from tiangong_audit.workflows.model_review import dataset_snapshot_sha256
+
+    template = tmp_path / "template.docx"
+    make_docx(template)
+    client = FakeClient()
+    review_api = FakeReviewAPI(client)
+    workflow = ProcessPassWorkflow(
+        client=client,
+        review_api=review_api,
+        dataset_api=FakeDatasetAPI(),
+        template_path=template,
+        current_user_id="reviewer-1",
+        uuid_factory=iter(["docx-1", "source-1"]).__next__,
+        today=lambda: date(2026, 6, 23),
+        validate_source=lambda payload: {"success": True, "validationIssues": []},
+    )
+    expected = {
+        "dataset_id": "process-1",
+        "version": "01.01.000",
+        "dataset_snapshot_sha256": dataset_snapshot_sha256(
+            FakeDatasetAPI().get_dataset("process-1", "01.01.000", DatasetType.PROCESS)
+        ),
+    }
+    # The matching identity passes; a changed field must stop the flow.
+    expected[field] = value
+
+    with pytest.raises(ProcessPassFlowError, match=message):
+        workflow.execute("review-1", tmp_path / "case", execute=True, expected=expected)
+    assert client.uploads == []
+    assert review_api.saved == []

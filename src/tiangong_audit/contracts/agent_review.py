@@ -59,14 +59,23 @@ def new_agent_findings_template(
     review_id: str,
     dataset_id: str = "",
     dataset_type: str = "",
+    dataset_version: str = "",
+    dataset_snapshot_sha256: str = "",
     rules_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Scaffold an agent-findings.json with every required rule pending."""
+    """Scaffold an agent-findings.json with every required rule pending.
+
+    The version and snapshot hash bind the judgments to the exact dataset
+    content they were made against; a re-intake with changed content makes
+    the file stale instead of silently reusing it.
+    """
 
     return {
         "schema_version": AGENT_FINDINGS_SCHEMA_VERSION,
         "review_id": review_id,
         "dataset_id": dataset_id,
+        "dataset_version": dataset_version,
+        "dataset_snapshot_sha256": dataset_snapshot_sha256,
         "dataset_type": dataset_type,
         "reviewed_by": "",
         "source_documents_read": [],
@@ -113,7 +122,7 @@ class AgentFindingsAdmission:
         return errors
 
 
-def admit_agent_findings(payload: Any, *, dataset_type: str = "", rules_dir: Path | None = None, case_root: Path | None = None, expected_review_id: str | None = None, expected_dataset_id: str | None = None) -> AgentFindingsAdmission:
+def admit_agent_findings(payload: Any, *, dataset_type: str = "", rules_dir: Path | None = None, case_root: Path | None = None, expected_review_id: str | None = None, expected_dataset_id: str | None = None, expected_version: str | None = None, expected_snapshot_sha256: str | None = None) -> AgentFindingsAdmission:
     """Validate file and individual records before formal aggregation.
 
     Without case_root this validates structure only; formal review supplies the
@@ -135,6 +144,15 @@ def admit_agent_findings(payload: Any, *, dataset_type: str = "", rules_dir: Pat
     for key, expected in (("review_id", expected_review_id), ("dataset_id", expected_dataset_id)):
         if expected is not None and payload.get(key) != expected:
             result.file_errors.append(f"{key} must match current case {expected!r}")
+    for key, expected in (
+        ("dataset_version", expected_version),
+        ("dataset_snapshot_sha256", expected_snapshot_sha256),
+    ):
+        if expected is not None and payload.get(key) != expected:
+            result.file_errors.append(
+                f"{key} must match the current dataset snapshot {expected!r}; "
+                "judgments made against another version or content are stale and must be re-reviewed"
+            )
     for key in ("rule_reviews", "additional_findings"):
         value = payload.get(key, [] if key == "additional_findings" else None)
         if not isinstance(value, list):
@@ -222,9 +240,9 @@ def admit_agent_findings(payload: Any, *, dataset_type: str = "", rules_dir: Pat
     return result
 
 
-def validate_agent_findings(payload: Any, *, dataset_type: str = "", rules_dir: Path | None = None, case_root: Path | None = None, expected_review_id: str | None = None, expected_dataset_id: str | None = None) -> list[str]:
+def validate_agent_findings(payload: Any, *, dataset_type: str = "", rules_dir: Path | None = None, case_root: Path | None = None, expected_review_id: str | None = None, expected_dataset_id: str | None = None, expected_version: str | None = None, expected_snapshot_sha256: str | None = None) -> list[str]:
     """Compatibility API returning all human-readable admission errors."""
-    return admit_agent_findings(payload, dataset_type=dataset_type, rules_dir=rules_dir, case_root=case_root, expected_review_id=expected_review_id, expected_dataset_id=expected_dataset_id).errors
+    return admit_agent_findings(payload, dataset_type=dataset_type, rules_dir=rules_dir, case_root=case_root, expected_review_id=expected_review_id, expected_dataset_id=expected_dataset_id, expected_version=expected_version, expected_snapshot_sha256=expected_snapshot_sha256).errors
 
 
 def uncovered_required_rule_ids(payload: Any, *, dataset_type: str, rules_dir: Path | None = None) -> list[str]:

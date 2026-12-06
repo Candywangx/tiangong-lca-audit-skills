@@ -441,7 +441,7 @@
         "linked flow UUID and version when linked metadata is supplied",
         "provenance of the exact linked snapshot or mapping used for this audit"
       ],
-      "decision": "Record input_gap when the exact referenced flow cannot be verified. Do not use conflicting linked-flow metadata or an unbound latest version as evidence for the current reference. Prefer this specific rule over a generic evidence finding for flow-version gaps; missing or mismatched evidence does not itself prove the flow content is wrong.",
+      "decision": "Record input_gap when the exact referenced flow cannot be verified. Do not use conflicting linked-flow metadata or an unbound latest version as evidence for the current reference. Prefer this specific rule over a generic evidence finding for flow-version gaps; missing or mismatched evidence does not itself prove the flow content is wrong. When the audit tool's exact-version lookup fails, the gap is auditor-side and not platform-actionable; only when the platform confirms that no flow exists for the referenced UUID and version is the submitter asked to correct the reference.",
       "suggestion": "Obtain the flow snapshot or a verifiable mapping for the exact referenced ID and version, then recheck the affected flow metadata and unit.",
       "exceptions": [
         "A verified mapping establishes the exact referenced version.",

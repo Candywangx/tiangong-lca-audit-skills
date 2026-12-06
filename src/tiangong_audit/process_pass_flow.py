@@ -10,6 +10,7 @@ from typing import Any
 
 from tiangong_audit.integrations.tiangong_api import DatasetType
 from tiangong_audit.integrations.tidas_sdk import validate_enhanced
+from tiangong_audit.workflows.model_review import dataset_snapshot_sha256
 
 
 OWNER_CONTACT_ID = "a1d95758-6904-4802-a061-fedc6ac4b4b4"
@@ -236,13 +237,35 @@ class ProcessPassWorkflow:
             lambda payload: validate_enhanced(payload, entity_type="source", mode="weak")
         )
 
-    def execute(self, review_id: str, output_dir: Path, *, execute: bool = False) -> dict[str, Any]:
+    def execute(
+        self,
+        review_id: str,
+        output_dir: Path,
+        *,
+        execute: bool = False,
+        expected: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Prepare (and with execute=True write) the pass flow.
+
+        ``expected`` carries the audited case identity (dataset_id, version and
+        dataset_snapshot_sha256). The flow stops before any write if the
+        platform task or dataset no longer matches what was audited.
+        """
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
 
         task = self.review_api.get_task(review_id)
         write_json(output_dir / "task-before.json", task)
         self._check_task(task)
+        if expected:
+            if (task.get("data_id"), task.get("data_version")) != (
+                expected.get("dataset_id"), expected.get("version")
+            ):
+                raise ProcessPassFlowError(
+                    "Task dataset identity does not match the audited case: "
+                    f"{task.get('data_id')}@{task.get('data_version')} != "
+                    f"{expected.get('dataset_id')}@{expected.get('version')}"
+                )
 
         comment_before = self._current_comments(review_id)
         write_json(output_dir / "comment-before.json", comment_before)
@@ -257,6 +280,11 @@ class ProcessPassWorkflow:
             task["data_id"], task["data_version"], self.dataset_type()
         )
         write_json(output_dir / "dataset-before.json", dataset)
+        if expected and expected.get("dataset_snapshot_sha256"):
+            if dataset_snapshot_sha256(dataset) != expected["dataset_snapshot_sha256"]:
+                raise ProcessPassFlowError(
+                    "Platform dataset content changed since the audited snapshot; re-run intake and review"
+                )
         dataset_json = dataset.get("json") or {}
         if self.dataset_root_key() not in dataset_json:
             raise ProcessPassFlowError(f"Dataset is not a {self.dataset_root_key()}")

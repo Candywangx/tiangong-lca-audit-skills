@@ -33,6 +33,42 @@
 `.env`。直接运行解析 Skill 脚本时须把变量导出到进程环境；脚本本身不自动加载 `.env`。账号、token、API key 和 `.env` 不得提交到仓库，也不得粘贴到聊天或案件
 记录。
 
+## 更换 Agent 后的启动与验证
+
+先将工作目录切到本仓库根目录，再执行命令。平台客户端加载的是 `Path.cwd() / ".env"`，
+不会自动寻找相邻仓库的配置；进程中已有的同名环境变量优先，即使它是空值。
+`uv run` 使用本项目依赖环境，`.env` 则提供平台和解析服务配置，两者不可互相替代。
+已有 `.env` 时不要再次用 `.env.example` 覆盖。新克隆、worktree 或换电脑不会通过 Git
+获得被忽略的 `.env`，需要单独安全配置；不要将凭据写进聊天、命令参数或文档。
+
+本地合约自检与实际平台连接分开验证：
+
+```bash
+uv run python -m tiangong_audit.cli check
+uv run python -m tiangong_audit.cli fetch-tasks \
+  --role admin --status unassigned --page-size 1 \
+  --output cases/queues/environment-check.json
+```
+
+第二条只读平台，将队列保存在被忽略的 `cases/`。成功返回空队列也代表请求成功，
+不代表存在可审核任务。`check` 不检查账号、网络或解析服务，不能据此宣布在线审核可用。
+如连接失败，先只检查配置项是否存在、当前目录和进程环境是否覆盖配置，不输出配置值。
+`Missing platform configuration` 表示缺少配置；登录失败或网络错误应分别排查，不能作为数据审核结论。
+
+独立解析脚本不自动加载 `.env`。在本仓库中用 `uv` 显式加载，避免依赖上一个 Agent 的 shell：
+
+```bash
+uv run --env-file .env python skill/document-granular-decompose/scripts/mineru_fulltext_extract.py \
+  --file /path/to/source.pdf \
+  --output-dir "cases/active/<review_id>/sources/source-001/parser-output"
+```
+
+`UNSTRUCTURED_API_BASE_URL` 推荐填写服务根地址（保留必要的反向代理前缀），
+使默认模式为普通解析；历史完整 `/mineru_with_images` 地址会推断为图片增强模式。
+该命令会读取服务实时 OpenAPI 并执行默认 advanced 解析；只有实际产出证据包后才算解析验证成功。
+
+## 解析与认证细节
+
 解析 Skill 保持自包含的 Python 标准库实现，需要 POSIX 文件锁（`fcntl`），不需要安装审核 Runtime 或额外 HTTP 包，也不新增必填环境变量。
 小 source 可同步处理，长文档和图片增强优先异步。部署须提供所选模式对应的 worker；新提交必须能读取实际 OpenAPI，不能用离线快照绕过。
 配置细节见 [解析环境说明](../skill/document-granular-decompose/references/env.md)，API 参数、格式、输出和恢复合同统一见

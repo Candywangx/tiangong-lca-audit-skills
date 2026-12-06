@@ -135,26 +135,33 @@ uv run python -m tiangong_audit.cli case update <review-id> \
 保留尚未完成的原输出目录和 `request.json` 以续查同一任务，不因超时删除记录。
 审核使用块渲染文本核对原文，服务 `fulltext.txt` 单独保留；图片描述不是逐字引文，`pypdf` 不得作为唯一最终证据。若抽取文本引用 Supplementary Table、appendix、source
 table、附表、附录或补充材料，`sources/*/manifest.json` 的
-`related_artifact_requirements` 会记录需继续追踪的补充材料。
+`related_artifact_requirements` 会记录需继续追踪的补充材料；关闭记录用 `source resolve-related` 写入
+`source-checks/related-artifacts.json`（重新抽取不会覆盖）。`intake-review` 还会按精确版本补取交换引用的流、
+流属性和单位组，写入 `snapshots/flows/` 与 `snapshots/linked-flows.json`。
 `source-checks/checks.json` 由 Agent 或人工阅读 source 原文和数据集字段后写入；
 写入后可用 `case update --set-step source_verified` 标记语义核验完成。
 `agent-review/agent-findings.json` 保存 Agent 对必审判断型规则的逐条复核结论，
-经 `agent-findings validate` 通过后 semantic-review 会标记 `agent_reviewed`。
+经 `agent-findings validate` 通过后 semantic-review 会标记 `agent_reviewed`；该文件绑定
+`dataset_version` 与 `dataset_snapshot_sha256`。重新 intake 发现数据内容变化时，旧的 agent-findings、checks、
+related-artifacts、platform-opinions 和 reports 移入 `history/stale-<时间>/` 并附 `reason.json`。
 
 `semantic-review` 会读取 Skill references、rules、`precheck/`、
 `agent-review/agent-findings.json`、`source-checks/`、`sources/*/extracted.md`
 和模型关联过程证据，写入 `reports/semantic-context.json`、
 `reports/semantic-review.json`、`reports/semantic-review.md` 和
 `reports/audit-result.platform.json`，并标记 `semantic_reviewed`；只有 Agent 复核
-通过契约校验且 source 核验存在时才标记 `reported` 并进入 `reported` 状态。
-平台草稿 dry-run、执行成功或失败都会追加到 `operations/oplog.jsonl`；写回成功后才标记
-`platform_written` 并把状态更新为 `draft_saved`。
+通过契约校验、source 核验存在且没有核心审核缺口（未核验核心字段、未读完全文、缺高保真解析、补充材料未关闭或不可用、
+流证据缺失、必审规则 `cannot_judge`、来源未证实/存疑或其他 `input_gap`/`manual_review` 未决项）时才标记 `reported` 并进入 `reported` 状态；否则状态为 `reported_incomplete`。
+平台草稿与提交的 dry-run、执行成功或失败都会追加到 `operations/oplog.jsonl`；写入后读回验证通过才标记
+`platform_written` 并把状态更新为 `draft_saved` 或 `submitted`，读回不符时状态为 `write_unverified`。
 
 状态语义：
 
 - `not_started`：队列中有任务，本地没有 case。
 - `intake_completed`：已拉取数据、source 和预检，还没生成正式审核报告。
+- `reported_incomplete`：报告已生成，但核心审核仍有缺口，不能作为已完成审核。
 - `reported` / `reported_not_written`：完整审核报告已生成，平台草稿未保存。
+- `write_unverified`：平台写入已调用，但读回未能确认，须人工核对平台状态。
 - `draft_saved`：平台草稿已保存，但没有提交审核意见。
 - `submitted` / `completed`：后续人工确认后才可标记为最终已处理。
 

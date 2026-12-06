@@ -41,6 +41,8 @@
 
 缺少这些关联证据时，程序预检可以继续，但完整审核结论必须受到限制；不得因为页面主表未显示底层流属性而默认流、单位或类型正确。
 
+`intake-review` 对未内嵌流数据集的交换按精确 UUID/版本补取流、参考流属性和单位组，快照存于 `snapshots/flows/`，索引为 `snapshots/linked-flows.json`。补取结果分三类：`fetched`（已取得，单位链完整度见 `unit_status`）、`not_found`（平台不存在该版本，属于交换引用需核对）、`fetch_failed`（审核侧取证失败，不得要求提交者修改，也不能视为已核验）。补取只用于标准化，`dataset.raw.json` 保持平台原样。
+
 ## 4. 模型审核最低输入
 
 完整审核至少需要：
@@ -71,7 +73,7 @@
 ### 交换标准化的证据边界
 
 - 原始交换的 `resultingAmount` 与 `meanAmount` 仅在首选字段缺失、为 null 或空字符串时回退；0和负值须保留，数值正负是否合理仍需按对象判断。非法或非有限量标准化为 null，不用另一个数值掩盖；`raw` 保留原始输入，source claims 同样保留0。当前数值消费者仍使用浮点数，精确数值核验应回到原始值，不以浮点舍入差异作退回依据。
-- 原始交换附带的 `flow_binding` 记录引用与内嵌流的 UUID/版本。状态 `matched` 表示四项齐全且相符；`mismatch` 为明确矛盾；`incomplete` 为身份部分缺失；`legacy` 为引用完整但旧格式内嵌身份均缺失；`missing` 为未提供内嵌流。错配或不完整身份的内嵌元数据不参与标准化判断；旧格式可保留提取结果，但绑定仍属缺口。诊断只适用于提供的材料，不推断平台原始流内容错误。
+- 原始交换附带的 `flow_binding` 记录引用与内嵌流（或按精确版本补取的流）的 UUID/版本。状态 `matched` 表示四项齐全且相符；`mismatch` 为明确矛盾；`incomplete` 为身份部分缺失；`legacy` 为引用完整但旧格式内嵌身份均缺失；`missing` 为未提供内嵌流。错配或不完整身份的内嵌元数据不参与标准化判断；旧格式可保留提取结果，但绑定仍属缺口。诊断只适用于提供的材料，不推断平台原始流内容错误。
 - `reference_property_binding` 的 `matched` 只表示参考属性指针唯一命中；`missing_pointer`、`unmatched`、`ambiguous` 分别表示缺指针、未命中、重复命中。不得拿首条可见属性代替。命中指针也不证明单位链内容正确，仍需核查实际参考属性与单位证据。
 - 已投影输入没有上述诊断时，不能把诊断缺席视为已验证。按实际可见信息完成相应检查；流身份问题使用 `process.flow.version_identity`，关键模型过程报告的精确版本与快照要求见本契约的模型关联过程审核索引。
 
@@ -95,11 +97,12 @@ source 核验材料可以包括：
 - PDF/全文、补充材料、附录、source table、raw import 表或工程资料的本地路径、URL、checksum 或受控附件位置。
 - `source-checks/claims.json`：程序抽取的待核验字段清单，只是 Agent source 语义核验的输入，不是核验结论；过程数据必须把所有输入/输出交换的方向、名称、数量和单位等可见字段纳入 claims，不得只抽取参考流。
 - `source-checks/checks.json`：Agent 或人工阅读数据集字段与 source 原文后写出的字段级语义核验状态；不得由字符串匹配程序自动生成最终结论。
+- `source-checks/related-artifacts.json`：补充材料追踪项的关闭记录，用 `source resolve-related` 写入。manifest 中的追踪项会随重新抽取而重建，关闭记录因此单独保存：`resolved` 须有指向已取得材料或其核验的 `evidence_refs`，`not_applicable` 须说明该材料不支撑任何被核验字段，`unavailable` 须列出 `affected_fields`（这些字段按信息缺口处理）；三者都须写明 `judgment`。没有有效关闭记录的追踪项保持“需人工确认”。
 
 取得解析包后，用 `source attach-extraction --review-id <review-id> --source-dir source-00N --extracted-text <DIR/extracted.md> --extraction-dir <DIR>` 回填。
 `--extracted-text` 指向带页/块定位的文本；`--extraction-dir` 同时导入完整包到 source 的 `parsing/`，保留旧抽取文本、更新 manifest 并重扫补充材料引用。
 小 source 可同步解析，长文档和图片增强优先异步；执行与恢复按 [解析 Skill](../../document-granular-decompose/SKILL.md)。
-`pypdf` 基础文本不得作为 PDF/Office/图片或复杂表格的唯一最终证据。图片描述是模型生成内容，必须核对原图，不能当作原文逐字引用。
+`pypdf` 基础文本不得作为 PDF/Office/图片或复杂表格的唯一最终证据。图片描述是模型生成内容，必须核对原图，不能当作原文逐字引用。按文件后缀或 content type 可识别为此类材料、但 manifest 未记录 `document-granular-decompose` 抽取方式及哈希一致的完整 `parsing/` 证据包时，正式审核输出 `source.document.basic_extraction_only`（需人工确认），核心审核不算完成。
 
 只有 source 摘录、页码、表名、附录或可复核换算链能直接支持的内容，才能作为 source 证据。若字段依赖补充表或 source table，但当前只取得主文 PDF，应记录缺失的具体字段，例如 amount、unit basis、qref、flow identity、location/year、boundary 或 allocation；不得把 source 不可用、补充表缺失或字段未命中解释为来源已通过。
 
@@ -108,9 +111,9 @@ source 核验材料可以包括：
 
 `evidence_refs` 使用当前案件根目录的相对文件路径，支持 `path`、`path#/JSON/pointer`、`path:pN`、`path:bN` 和 `path:pN:bN`。JSON pointer 按键是否存在核验，`0`、`false`、`null` 和空值均可定位。页号和块号从 1 开始；PDF 页号按真实页数核验，Markdown 需保留 `# Page N` 与 `### Block N` 标记，解析 JSON 按 `result` 列表的全局块序号和整数 `page_number` 核验。块号必须唯一；带页号的块引用必须归属该页。不支持的定位、不可读文件、越界路径和逃逸符号链接不能作为有效证据。
 
-Agent 的 `pass`、`fail`、`not_applicable` 以及 `additional_findings` 必须带非空证据和可定位的 `evidence_refs`。正式 `semantic-review` 同时核对 `review_id`、`dataset_id`、`dataset_type` 和案件证据根目录；身份不匹配时整份 Agent 文件隔离，单条引用无效时隔离该记录，其余有效记录保留原始索引。没有案件根目录的独立契约校验仅报告结构有效，不能称为证据已验证。
+Agent 的 `pass`、`fail`、`not_applicable` 以及 `additional_findings` 必须带非空证据和可定位的 `evidence_refs`。正式 `semantic-review` 同时核对 `review_id`、`dataset_id`、`dataset_version`、`dataset_snapshot_sha256`、`dataset_type` 和案件证据根目录；版本或快照 hash 与当前 `snapshots/dataset.raw.json` 不一致的复核属于过期判断，须针对新快照重新复核。重新 intake 发现数据内容变化时，旧的 Agent 复核、来源核验、关闭记录、平台意见和报告移入案件 `history/`，不再参与正式审核；身份不匹配时整份 Agent 文件隔离，单条引用无效时隔离该记录，其余有效记录保留原始索引。没有案件根目录的独立契约校验仅报告结构有效，不能称为证据已验证。
 
-来源核验只接受 `matched`、`conflict`、`not_applicable`、`ambiguous`、`not_found`。每条 `field` 必须绑定 `claims.json` 的实际字段；提供 `dataset_value` 时必须与 claim 值一致。`matched`、`conflict`、`not_applicable` 的 `checked_source_id` 或 `source_ref_id` 必须映射到当前案件的可读来源文档，两者同时提供时必须一致，并提供 `evidence` 或 `matched_excerpt`；`not_applicable` 还必须在 `confidence_reason` 或 `notes` 解释适用性。可通过 `evidence_refs` 引用该来源目录中的 JSON、页、块等证据；旧格式未给 `evidence_refs` 时引用已识别来源的抽取文档，`page` 转为其 `:pN` 定位。无效记录保留在上下文中并形成核验缺口，不计入来源覆盖或冲突；所有汇总仅使用准入记录。
+来源核验只接受 `matched`、`conflict`、`not_applicable`、`ambiguous`、`not_found`。每条 `field` 必须绑定 `claims.json` 的实际字段，并必须提供与 claim 值一致的 `dataset_value`，以便数据变化后识别过期核验。`matched`、`conflict`、`not_applicable` 的 `checked_source_id` 或 `source_ref_id` 必须映射到当前案件的可读来源文档，两者同时提供时必须一致，并提供 `evidence` 或 `matched_excerpt`；`not_applicable` 还必须在 `confidence_reason` 或 `notes` 解释适用性。可通过 `evidence_refs` 引用该来源目录中的 JSON、页、块等证据；旧格式未给 `evidence_refs` 时引用已识别来源的抽取文档，`page` 转为其 `:pN` 定位。无效记录保留在上下文中并形成核验缺口，不计入来源覆盖或冲突；所有汇总仅使用准入记录。
 
 来源 manifest 的抽取路径可为相对 manifest 的路径或案件根目录内的旧版绝对路径；不能越界，也不能按 basename 回退到另一文件。`source_documents_read` 只认可来源文档的完整案件相对路径，文件名或后缀匹配不能确认已读全文。
 

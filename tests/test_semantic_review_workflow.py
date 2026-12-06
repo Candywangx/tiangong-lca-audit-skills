@@ -10,6 +10,7 @@ from tiangong_audit.contracts.agent_review import required_rule_ids
 from tiangong_audit.workflows import semantic_review
 from tiangong_audit.workflows.semantic_review import MAX_CONTEXT_TEXT_CHARS
 from tiangong_audit.workflows.semantic_review import _source_conflict_severity
+from tiangong_audit.workflows.model_review import dataset_snapshot_sha256
 from tiangong_audit.workflows.title_duplicate import check_title_duplicates
 
 
@@ -149,7 +150,7 @@ def test_source_conflict_severity_requires_matching_valid_agent_finding(tmp_path
     elif invalid == "passed_rule":
         extra["reviewed_finding_ref"]["pointer"] = "/rule_reviews/1"
     _write_json(case_root / "source-checks/checks.json", [{
-        "field": "process.cutoff.zh", "status": "conflict", "source_ref_id": "source-1",
+        "field": "process.cutoff.zh", "dataset_value": "覆盖比例", "status": "conflict", "source_ref_id": "source-1",
         "dataset_value": "覆盖比例", "evidence": "费用比例", "extra": extra,
     }])
     if invalid:
@@ -177,7 +178,7 @@ def test_reviewed_advisory_does_not_remove_other_source_limits(tmp_path, status,
         "evidence_refs": ["sources/source-001/extracted.md:p3"],
     }})
     _write_json(case_root / "source-checks/checks.json", [
-        {"field": "process.cutoff.zh", "status": "conflict", "source_ref_id": "source-1",
+        {"field": "process.cutoff.zh", "dataset_value": "覆盖比例", "status": "conflict", "source_ref_id": "source-1",
          "evidence": "来源中的范围", "extra": {"reviewed_severity": "advisory", "reviewed_finding_ref": {
              "path": "agent-review/agent-findings.json", "pointer": "/rule_reviews/0",
          }}},
@@ -245,7 +246,7 @@ def test_cannot_judge_advisory_cannot_approve_or_downgrade_source_conflict(tmp_p
     _write_agent_findings(case_root, overrides={required_rule_ids("process")[0]: {
         "verdict": "cannot_judge", "severity": "advisory", "judgment": "尚未核实该规则。",
     }})
-    check = {"field": "process.name.zh", "status": "matched", "source_ref_id": "source-1", "evidence": "产品"}
+    check = {"field": "process.name.zh", "dataset_value": "叶片制造", "status": "matched", "source_ref_id": "source-1", "evidence": "产品"}
     if override_source:
         check.update({"status": "conflict", "extra": {
             "reviewed_severity": "advisory", "reviewed_finding_ref": {
@@ -819,6 +820,8 @@ def _write_agent_findings(
         "schema_version": "tiangong-audit-agent-findings-v1",
         "review_id": "review-1",
         "dataset_id": "dataset-1",
+        "dataset_version": "01.01.000",
+        "dataset_snapshot_sha256": _current_snapshot_sha256(case_root),
         "dataset_type": "process",
         "reviewed_by": "agent",
         "source_documents_read": source_documents_read or [],
@@ -826,6 +829,12 @@ def _write_agent_findings(
         "additional_findings": [],
     }
     _write_json(case_root / "agent-review/agent-findings.json", payload)
+
+
+def _current_snapshot_sha256(case_root: Path) -> str:
+    return dataset_snapshot_sha256(
+        json.loads((case_root / "snapshots/dataset.raw.json").read_text(encoding="utf-8"))
+    )
 
 
 def _write_skill_contract_files(root: Path) -> None:
@@ -947,7 +956,7 @@ def test_valid_source_downgrade_survives_unrelated_invalid_record(tmp_path):
         ids[1]: {"verdict": "pass", "evidence": "", "evidence_refs": []},
     })
     _write_json(case_root / "source-checks/checks.json", [{
-        "field": "process.cutoff.zh", "status": "conflict", "source_ref_id": "source-1",
+        "field": "process.cutoff.zh", "dataset_value": "覆盖比例", "status": "conflict", "source_ref_id": "source-1",
         "evidence": "费用比例", "extra": {"reviewed_severity": "advisory", "reviewed_finding_ref": {
             "path": "agent-review/agent-findings.json", "pointer": "/rule_reviews/0",
         }},
@@ -1096,3 +1105,295 @@ def test_source_json_pointer_and_block_refs_admit_supported_statuses(tmp_path, s
     _write_json(checks_path, json.loads(checks_path.read_text())[1:])
     result = semantic_review('review-1', root=tmp_path, batch_id='b-1', case_store=store)
     assert result['conclusion'] == conclusion
+
+
+def test_agent_findings_bound_to_another_snapshot_are_stale(tmp_path):
+    _write_skill_contract_files(tmp_path)
+    store, case_root = _create_clean_process_case(tmp_path)
+    _write_json(case_root / "source-checks/checks.json", [{
+        "field": "process.name.zh", "dataset_value": "叶片制造", "source_ref_id": "source-1",
+        "status": "matched", "evidence": "blade manufacture", "page": 3,
+    }])
+    _write_agent_findings(case_root, verdict="pass")
+    agent_path = case_root / "agent-review/agent-findings.json"
+    agent = json.loads(agent_path.read_text(encoding="utf-8"))
+    assert semantic_review("review-1", root=tmp_path, batch_id="b-1", case_store=store)["agent_review"]["valid"] is True
+
+    agent["dataset_snapshot_sha256"] = "0" * 64
+    _write_json(agent_path, agent)
+    summary = semantic_review("review-1", root=tmp_path, batch_id="b-1", case_store=store)
+
+    assert summary["agent_review"]["valid"] is False
+    assert any("stale" in error for error in summary["agent_review"]["file_errors"])
+    assert summary["conclusion"] != "通过"
+
+
+def test_source_check_without_dataset_value_is_not_admitted(tmp_path):
+    _write_skill_contract_files(tmp_path)
+    store, case_root = _create_clean_process_case(tmp_path)
+    _write_json(case_root / "source-checks/checks.json", [{
+        "field": "process.name.zh", "source_ref_id": "source-1",
+        "status": "matched", "evidence": "blade manufacture", "page": 3,
+    }])
+    _write_agent_findings(case_root, verdict="pass")
+
+    summary = semantic_review("review-1", root=tmp_path, batch_id="b-1", case_store=store)
+    semantic = json.loads((case_root / "reports/semantic-review.json").read_text(encoding="utf-8"))
+    invalid = [item for item in semantic["findings"] if item["rule_id"] == "semantic.source_checks.invalid"]
+    assert invalid and "dataset_value is required" in invalid[0]["evidence"]
+    assert summary["conclusion"] != "通过"
+
+
+def test_platform_result_carries_snapshot_binding(tmp_path):
+    _write_skill_contract_files(tmp_path)
+    store, case_root = _create_clean_process_case(tmp_path)
+    _write_agent_findings(case_root, verdict="pass")
+    semantic_review("review-1", root=tmp_path, batch_id="b-1", case_store=store)
+    platform = json.loads((case_root / "reports/audit-result.platform.json").read_text(encoding="utf-8"))
+    assert platform["dataset_snapshot_sha256"] == _current_snapshot_sha256(case_root)
+
+
+def _passing_case(tmp_path):
+    _write_skill_contract_files(tmp_path)
+    store, case_root = _create_clean_process_case(tmp_path)
+    _write_json(case_root / "source-checks/claims.json",
+                {"process.name.zh": "叶片制造", "process.time.referenceYear": "2024"})
+    _write_json(case_root / "source-checks/checks.json", [
+        {"field": "process.name.zh", "dataset_value": "叶片制造", "source_ref_id": "source-1",
+         "status": "matched", "evidence": "blade manufacture", "page": 3},
+        {"field": "process.time.referenceYear", "dataset_value": "2024", "source_ref_id": "source-1",
+         "status": "matched", "evidence": "data collected in 2024", "page": 4},
+    ])
+    _write_agent_findings(case_root, verdict="pass")
+    return store, case_root
+
+
+def _update_source_manifest(case_root, **changes):
+    path = case_root / "sources/source-001/manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest.update(changes)
+    _write_json(path, manifest)
+
+
+def _write_parser_bundle(case_root):
+    import hashlib
+
+    source_dir = case_root / "sources/source-001"
+    files = {}
+    for name in ("result.json", "extracted.md", "fulltext.txt", "request.json", "openapi.json"):
+        path = source_dir / "parsing" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = (source_dir / "extracted.md").read_bytes() if name == "extracted.md" else f"{name}\n".encode()
+        path.write_bytes(data)
+        files[name] = {"path": f"parsing/{name}", "sha256": hashlib.sha256(data).hexdigest()}
+    return {"files": files}
+
+
+def test_complete_core_review_is_reported_complete(tmp_path):
+    store, case_root = _passing_case(tmp_path)
+    summary = semantic_review("review-1", root=tmp_path, batch_id="b-1", case_store=store)
+    assert summary["conclusion"] == "通过"
+    assert summary["audit_completeness"]["core_review_complete"] is True
+    assert summary["audit_completeness"]["core_gaps"] == []
+    assert store.get_case("review-1", batch_id="b-1").status == "reported"
+
+
+def test_unverified_core_claim_keeps_core_review_open(tmp_path):
+    store, case_root = _passing_case(tmp_path)
+    _write_json(case_root / "source-checks/claims.json", {
+        "process.name.zh": "叶片制造", "process.time.referenceYear": "2024", "process.geography.location.zh": "江苏",
+    })
+    summary = semantic_review("review-1", root=tmp_path, batch_id="b-1", case_store=store)
+    completeness = summary["audit_completeness"]
+    assert completeness["report_inputs_complete"] is True
+    assert completeness["complete"] is False
+    assert "core_claims_unverified" in completeness["missing"]
+    manifest = store.get_case("review-1", batch_id="b-1")
+    assert manifest.status == "reported_incomplete"
+    assert manifest.steps["reported"] is False
+
+
+@pytest.mark.parametrize("manifest_changes, with_bundle, gap_expected", [
+    ({"file_path": "original.pdf", "content_type": "application/pdf"}, False, True),
+    ({"file_path": "original.pdf", "extraction_method": "document-granular-decompose"}, False, True),
+    ({"file_path": "original.pdf", "extraction_method": "document-granular-decompose"}, True, False),
+    ({"file_path": "notes.txt", "content_type": "text/plain"}, False, False),
+])
+def test_rich_documents_need_verified_high_fidelity_extraction(tmp_path, manifest_changes, with_bundle, gap_expected):
+    store, case_root = _passing_case(tmp_path)
+    changes = dict(manifest_changes)
+    if with_bundle:
+        changes["extraction_bundle"] = _write_parser_bundle(case_root)
+    _update_source_manifest(case_root, **changes)
+
+    summary = semantic_review("review-1", root=tmp_path, batch_id="b-1", case_store=store)
+    semantic = json.loads((case_root / "reports/semantic-review.json").read_text(encoding="utf-8"))
+    gaps = [item for item in semantic["findings"] if item["rule_id"] == "source.document.basic_extraction_only"]
+    assert bool(gaps) is gap_expected
+    if gap_expected:
+        assert gaps[0]["severity"] == "manual_review"
+        assert gaps[0]["platform_actionable"] is False
+        assert summary["conclusion"] == "需人工确认"
+        assert "high_fidelity_extraction_missing" in summary["audit_completeness"]["missing"]
+    else:
+        assert summary["conclusion"] == "通过"
+
+
+def test_tampered_parser_bundle_is_not_high_fidelity_evidence(tmp_path):
+    store, case_root = _passing_case(tmp_path)
+    bundle = _write_parser_bundle(case_root)
+    _update_source_manifest(case_root, file_path="original.pdf",
+                            extraction_method="document-granular-decompose", extraction_bundle=bundle)
+    (case_root / "sources/source-001/parsing/result.json").write_text("changed", encoding="utf-8")
+
+    summary = semantic_review("review-1", root=tmp_path, batch_id="b-1", case_store=store)
+    assert summary["conclusion"] == "需人工确认"
+    semantic = json.loads((case_root / "reports/semantic-review.json").read_text(encoding="utf-8"))
+    gap = next(item for item in semantic["findings"] if item["rule_id"] == "source.document.basic_extraction_only")
+    assert "哈希不一致" in gap["evidence"]
+
+
+def _with_supplement_requirement(case_root):
+    _update_source_manifest(case_root, related_artifact_requirements=[{
+        "kind": "supplementary_material", "reference": "Supplementary Table S8",
+        "status": "requires_followup", "action": "Download Supplementary Table S8.",
+    }])
+
+
+@pytest.mark.parametrize("resolution, open_rule, conclusion", [
+    (None, "source.related_artifact.requires_followup", "需人工确认"),
+    ({"status": "resolved", "judgment": "已取得表 S8 并核对材料清单。",
+      "evidence_refs": ["sources/source-001/extracted.md:p3"]}, None, "通过"),
+    ({"status": "not_applicable", "judgment": "表 S8 仅为敏感性分析，不支撑任何被核验字段。"}, None, "通过"),
+    ({"status": "resolved", "judgment": "已取得。"}, "source.related_artifact.resolution_invalid", "信息不足"),
+    ({"status": "unavailable", "judgment": "出版商页面不提供补充材料。",
+      "affected_fields": ["process.time.referenceYear"]}, "source.related_artifact.unavailable", "信息不足"),
+])
+def test_supplementary_follow_ups_close_only_with_evidence(tmp_path, resolution, open_rule, conclusion):
+    store, case_root = _passing_case(tmp_path)
+    _with_supplement_requirement(case_root)
+    if resolution is not None:
+        _write_json(case_root / "source-checks/related-artifacts.json", {
+            "schema_version": "tiangong-audit-related-artifacts-v1",
+            "items": [{"source_dir": "source-001", "reference": "supplementary  table s8", **resolution}],
+        })
+
+    summary = semantic_review("review-1", root=tmp_path, batch_id="b-1", case_store=store)
+    semantic = json.loads((case_root / "reports/semantic-review.json").read_text(encoding="utf-8"))
+    related = {item["rule_id"] for item in semantic["findings"] if item["rule_id"].startswith("source.related_artifact.")}
+    if open_rule is None:
+        assert related == set()
+        assert summary["audit_completeness"]["complete"] is True
+    else:
+        assert open_rule in related
+    assert summary["conclusion"] == conclusion
+
+
+def test_record_related_artifact_resolution_validates_reference_and_evidence(tmp_path):
+    from tiangong_audit.workflows.source import record_related_artifact_resolution
+
+    store, case_root = _passing_case(tmp_path)
+    _with_supplement_requirement(case_root)
+    kwargs = dict(root=tmp_path, source_dir_name="source-001", case_store=store, batch_id="b-1")
+
+    with pytest.raises(ValueError, match="no supplementary follow-up"):
+        record_related_artifact_resolution("review-1", reference="Appendix Z", status="not_applicable",
+                                           judgment="无关", **kwargs)
+    with pytest.raises(ValueError, match="evidence_refs"):
+        record_related_artifact_resolution("review-1", reference="Supplementary Table S8", status="resolved",
+                                           judgment="已取得", **kwargs)
+
+    record_related_artifact_resolution("review-1", reference="Supplementary Table S8", status="not_applicable",
+                                       judgment="仅敏感性分析。", **kwargs)
+    record_related_artifact_resolution("review-1", reference="Supplementary Table S8", status="resolved",
+                                       judgment="已取得并核对。", evidence_refs=["sources/source-001/extracted.md:p3"], **kwargs)
+    payload = json.loads((case_root / "source-checks/related-artifacts.json").read_text(encoding="utf-8"))
+    assert [item["status"] for item in payload["items"]] == ["resolved"]
+    assert semantic_review("review-1", root=tmp_path, batch_id="b-1", case_store=store)["conclusion"] == "通过"
+
+
+def test_cannot_judge_rule_keeps_core_review_incomplete(tmp_path):
+    store, case_root = _passing_case(tmp_path)
+    first_rule = required_rule_ids("process")[0]
+    _write_agent_findings(case_root, overrides={
+        first_rule: {
+            "verdict": "cannot_judge", "severity": "manual_review",
+            "location": "边界", "evidence": "材料缺少系统边界说明。",
+            "judgment": "证据不足以判断边界。", "suggestion": "补充边界说明。",
+        }
+    })
+    summary = semantic_review("review-1", root=tmp_path, batch_id="b-1", case_store=store)
+    assert summary["conclusion"] == "需人工确认"
+    assert summary["audit_completeness"]["complete"] is False
+    assert "agent_rules_cannot_judge" in summary["audit_completeness"]["missing"]
+    assert store.get_case("review-1", batch_id="b-1").status == "reported_incomplete"
+
+
+def test_unavailable_supplement_keeps_core_review_incomplete(tmp_path):
+    store, case_root = _passing_case(tmp_path)
+    _with_supplement_requirement(case_root)
+    _write_json(case_root / "source-checks/related-artifacts.json", {
+        "schema_version": "tiangong-audit-related-artifacts-v1",
+        "items": [{
+            "source_dir": "source-001", "reference": "Supplementary Table S8",
+            "status": "unavailable", "judgment": "出版商未提供补充材料。",
+            "affected_fields": ["process.time.referenceYear"],
+        }],
+    })
+    summary = semantic_review("review-1", root=tmp_path, batch_id="b-1", case_store=store)
+    assert summary["conclusion"] == "信息不足"
+    assert summary["audit_completeness"]["complete"] is False
+    assert "related_artifacts_unavailable" in summary["audit_completeness"]["missing"]
+    assert store.get_case("review-1", batch_id="b-1").status == "reported_incomplete"
+
+
+@pytest.mark.parametrize("check_status", ["ambiguous", "not_found"])
+def test_ambiguous_or_not_found_source_check_keeps_core_review_incomplete(tmp_path, check_status):
+    store, case_root = _passing_case(tmp_path)
+    _write_json(case_root / "source-checks/checks.json", [
+        {"field": "process.name.zh", "dataset_value": "叶片制造", "source_ref_id": "source-1",
+         "status": "matched", "evidence": "blade manufacture", "page": 3},
+        {"field": "process.time.referenceYear", "dataset_value": "2024", "source_ref_id": "source-1",
+         "status": check_status, "evidence": "year unclear"},
+    ])
+    summary = semantic_review("review-1", root=tmp_path, batch_id="b-1", case_store=store)
+    assert summary["conclusion"] == "需人工确认"
+    assert summary["audit_completeness"]["complete"] is False
+    assert "source_verification_incomplete" in summary["audit_completeness"]["missing"]
+    assert store.get_case("review-1", batch_id="b-1").status == "reported_incomplete"
+
+
+def test_verified_blocking_failure_still_completes_core_review(tmp_path):
+    store, case_root = _passing_case(tmp_path)
+    first_rule = required_rule_ids("process")[0]
+    _write_agent_findings(case_root, overrides={
+        first_rule: {
+            "verdict": "fail", "severity": "blocking",
+            "location": "边界", "evidence": "声明为摇篮到大门，但清单包含使用阶段。",
+            "judgment": "系统边界与清单存在明确矛盾。", "suggestion": "修正系统边界或移除使用阶段交换。",
+            "evidence_refs": ["snapshots/dataset.raw.json"],
+        }
+    })
+    summary = semantic_review("review-1", root=tmp_path, batch_id="b-1", case_store=store)
+    assert summary["conclusion"] == "不通过"
+    assert summary["audit_completeness"]["complete"] is True
+    assert summary["audit_completeness"]["core_gaps"] == []
+    assert store.get_case("review-1", batch_id="b-1").status == "reported"
+
+
+def test_unclassified_precheck_manual_review_keeps_core_review_incomplete(tmp_path):
+    store, case_root = _passing_case(tmp_path)
+    _write_json(case_root / "precheck/precheck.json", {
+        "dataset_type": "process",
+        "findings": [{
+            "rule_id": "process.inventory.water_balance_boundary", "severity": "manual_review",
+            "location": "输入/输出 / 水边界", "evidence": "存在水输入和废水输出。",
+            "judgment": "水边界待确认。", "suggestion": "补充水量平衡说明。",
+        }],
+        "summary": {"blocking": 0, "advisory": 0, "manual_review": 1, "input_gap": 0},
+    })
+    summary = semantic_review("review-1", root=tmp_path, batch_id="b-1", case_store=store)
+    assert summary["conclusion"] == "需人工确认"
+    assert summary["audit_completeness"]["complete"] is False
+    assert "manual_review_unresolved" in summary["audit_completeness"]["missing"]
+    assert store.get_case("review-1", batch_id="b-1").status == "reported_incomplete"
