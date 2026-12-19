@@ -10,6 +10,8 @@ import pytest
 
 from tiangong_audit.case_store import CaseStore
 from tiangong_audit.contracts.agent_review import new_agent_findings_template, required_rule_ids
+from tiangong_audit.contracts.execution import execution_plan, review_execution
+from tiangong_audit.contracts.rule_catalog import load_rule_catalog
 from tiangong_audit.workflows.semantic_review import semantic_review
 from tiangong_audit.workflows.title_duplicate import check_title_duplicates
 
@@ -32,18 +34,28 @@ def process_row(process_id='p1'):
             'dataSetInformation': {'common:UUID': process_id},
             'quantitativeReference': {'@type': 'Reference flow(s)', 'referenceToReferenceFlow': '1'},
         },
+        'modellingAndValidation': {'dataSourcesTreatmentAndRepresentativeness': {
+            'dataCutOffAndCompletenessPrinciples': '覆盖全部物料，无截断。'}},
         'administrativeInformation': {'publicationAndOwnership': {'common:dataSetVersion': VERSION}},
         'exchanges': {'exchange': {'@dataSetInternalID': '1', 'exchangeDirection': 'Output',
             'meanAmount': '1', 'referenceToFlowDataSet': {'@refObjectId': 'flow-1'}}},
     }}}
 
 
-def process_report(row):
-    total = len(required_rule_ids('process'))
+def process_report(row, target):
+    required = required_rule_ids('process')
+    total = len(required)
+    path = f"snapshots/linked-processes/{row['id']}.json"
+    payload = {'execution': execution_ledger(row['json'], 'process', path),
+        'rule_reviews': [{'rule_id': rid, 'verdict': 'pass'} for rid in required]}
+    execution = review_execution(payload, 'process', row['json'], case_root=target)
+    assert execution['tiangong']['complete']
+    execution['program'] = {r['execution']['code']: {'status': 'checked', 'evidence': '合成过程检查依据'}
+        for r in load_rule_catalog('process').values() if r['execution']['mode'] == 'program'}
     return {'schema_version': 'tiangong-audit-semantic-review-v1', 'review_task_id': 'process-review',
         'dataset_id': row['id'], 'version': row['version'], 'dataset_type': 'process',
         'audit_scope': 'full-lca-semantic-review', 'dataset_snapshot_sha256': digest(row['json']),
-        'conclusion': '通过', 'findings': [],
+        'conclusion': '通过', 'findings': [], 'execution': execution,
         'source_consistency': {'conclusion': '一致'}, 'rule_compliance': {'conclusion': '符合规则'},
         'audit_completeness': {'complete': True, 'agent_review_valid': True, 'source_checks_present': True,
             'source_checks_valid': True, 'missing': []},
@@ -59,6 +71,21 @@ def model_raw(nodes=None):
         'quantitativeReference': {'referenceToReferenceProcess': 'n1'},
         'technology': {'processes': {'processInstance': nodes if nodes is not None else node}},
     }}}
+
+
+def execution_ledger(raw, kind='model', path='snapshots/dataset.raw.json'):
+    ledger = execution_plan(kind, raw)
+    for layer in ledger.values():
+        for row in layer["rows"]:
+            refs = [path]
+            row.update(reason="测试审核范围", evidence_refs=refs)
+            if row["mode"] == "conditional":
+                row.update(screen="not_triggered", objects=[])
+            else:
+                row["verdict"] = "pass"
+                for obj in row["objects"]:
+                    obj.update(steps=["pass"] * 3, fact=obj["id"], judgment="测试断言", evidence_refs=refs)
+    return ledger
 
 
 def case(tmp_path, raw=None):
@@ -79,6 +106,7 @@ def case(tmp_path, raw=None):
     agent = new_agent_findings_template(review_id='model-review', dataset_id='m1', dataset_type='model',
         dataset_version=VERSION, dataset_snapshot_sha256=digest(raw or model_raw()))
     agent['reviewed_by'] = 'agent'
+    agent["execution"] = execution_ledger(raw or model_raw())
     for review in agent['rule_reviews']:
         review.update(verdict='pass', evidence='模型目标、结构和过程报告可核对。', judgment='逐项核查一致。', evidence_refs=['snapshots/dataset.raw.json'])
     write(target / 'agent-review/agent-findings.json', agent)
@@ -100,13 +128,14 @@ def save_model(target, raw):
         # The Agent re-reviews the replaced snapshot in these scenarios.
         agent = json.loads(agent_path.read_text())
         agent['dataset_snapshot_sha256'] = digest(raw)
+        agent["execution"] = execution_ledger(raw)
         write(agent_path, agent)
 
 
 def install_process(target, process_id='p1'):
     row = process_row(process_id)
     write(target / f'snapshots/linked-processes/{process_id}.json', row)
-    write(target / f'agent-review/process-reports/{process_id}.json', process_report(row))
+    write(target / f'agent-review/process-reports/{process_id}.json', process_report(row, target))
     write(target / 'snapshots/unit-evidence.json', {'reference_unit': 'kg', 'basis': '已核查关联流的质量参考属性及单位组。'})
     path = target / 'agent-review/model-process-audits.json'
     index = json.loads(path.read_text()) if path.exists() else {'schema_version': 'tiangong-audit-model-process-audits-v1', 'audit_scope': 'full-lca-semantic-review', 'process_audits': []}
@@ -167,12 +196,112 @@ def test_single_real_tidas_node_without_connections_can_pass(tmp_path):
     assert result['dataset_snapshot_sha256'] == digest(model_raw())
 
 
+@pytest.mark.parametrize('damage', [
+    'legacy', 'stale_catalog', 'incomplete', 'missing_rule', 'wrong_rule_id', 'screen',
+    'missing_object', 'unresolved', 'counts', 'missing_program', 'program_gap', 'bare_check',
+])
+def test_linked_report_needs_current_process_execution_and_coverage(tmp_path, damage):
+    store, target = case(tmp_path)
+    path = target / 'agent-review/process-reports/p1.json'
+    audit = json.loads(path.read_text())
+    core = audit['execution']['tiangong']
+    program = audit['execution']['program']
+    detail = core['rules']['P17']
+    if damage == 'legacy':
+        del audit['execution']
+    elif damage == 'stale_catalog':
+        core['catalog_sha256'] = 'old'
+    elif damage == 'incomplete':
+        core['complete'] = False
+    elif damage == 'missing_rule':
+        del core['rules']['P17']
+    elif damage == 'wrong_rule_id':
+        detail['rule_id'] = 'wrong'
+    elif damage == 'screen':
+        detail.update(screen='not_triggered', verdict='', expected=[], checked=[])
+    elif damage == 'missing_object':
+        detail.update(expected=[], checked=[])
+    elif damage == 'unresolved':
+        detail['unresolved'] = ['exchange/0']
+    elif damage == 'counts':
+        core['counts']['pass'] += 1
+    elif damage == 'missing_program':
+        del program['P19']
+    elif damage == 'program_gap':
+        program['C05']['status'] = 'review'
+    elif damage == 'bare_check':
+        del program['P01']['evidence']
+    write(path, audit)
+    result = report(tmp_path, store, target)
+    assert result['conclusion'] == '信息不足'
+    assert result['audit_completeness']['model']['audited_process_count'] == 0
+
+
+def test_linked_report_does_not_require_ilcd_or_publication_readiness(tmp_path):
+    store, target = case(tmp_path)
+    path = target / 'agent-review/process-reports/p1.json'
+    audit = json.loads(path.read_text())
+    del audit['execution']['ilcd']
+    audit['execution']['program']['P33']['status'] = 'review'
+    write(path, audit)
+    assert report(tmp_path, store, target)['conclusion'] == '通过'
+
+
+@pytest.mark.parametrize('conclusion', ['不通过', '信息不足', '需人工确认'])
+def test_linked_process_adverse_conclusion_requires_review_even_without_findings(tmp_path, conclusion):
+    store, target = case(tmp_path)
+    path = target / 'agent-review/process-reports/p1.json'
+    audit = json.loads(path.read_text())
+    audit['conclusion'] = conclusion
+    write(path, audit)
+    result = report(tmp_path, store, target)
+    assert result['conclusion'] == '需人工确认'
+    assert not result['audit_completeness']['complete']
+
+
+def test_missing_linked_report_path_names_the_missing_evidence(tmp_path):
+    store, target = case(tmp_path)
+    path = target / 'agent-review/model-process-audits.json'
+    index = json.loads(path.read_text())
+    del index['process_audits'][0]['report_path']
+    write(path, index)
+    result = report(tmp_path, store, target)
+    assert result['conclusion'] == '信息不足'
+    assert any('语义审核报告路径' in item['evidence'] for item in result['findings'])
+
+
 def two_nodes():
     first = model_raw()['lifeCycleModelDataSet']['lifeCycleModelInformation']['technology']['processes']['processInstance']
     second = copy.deepcopy(first)
     second['@dataSetInternalID'] = 'n2'
     first['connections'] = {'outputExchange': {'@flowUUID': 'flow-out', 'downstreamProcess': {'@id': 'n2', '@flowUUID': 'flow-in'}}}
     return [first, second]
+
+
+@pytest.mark.parametrize("reference,expected", [(0, "通过"), (False, "信息不足"), (7, "不通过")])
+def test_numeric_model_reference_is_not_a_truthiness_test(tmp_path, reference, expected):
+    raw = model_raw()
+    info = raw["lifeCycleModelDataSet"]["lifeCycleModelInformation"]
+    info["quantitativeReference"]["referenceToReferenceProcess"] = reference
+    info["technology"]["processes"]["processInstance"]["@dataSetInternalID"] = "0"
+    store, target = case(tmp_path, raw)
+    assert report(tmp_path, store, target)["conclusion"] == expected
+
+
+def test_separate_ledger_approval_gate(tmp_path):
+    store, target = case(tmp_path)
+    path = target / "agent-review/agent-findings.json"
+    payload = json.loads(path.read_text())
+    del payload["execution"]["ilcd"]
+    write(path, payload)
+    result = report(tmp_path, store, target)
+    assert result["conclusion"] == "通过"
+    assert not result["execution"]["ilcd"]["valid"]
+    del payload["execution"]["tiangong"]
+    write(path, payload)
+    result = report(tmp_path, store, target)
+    assert result["conclusion"] != "通过"
+    assert "tiangong_execution_incomplete" in result["audit_completeness"]["missing"]
 
 
 def test_same_process_uuid_in_distinct_instances_and_different_link_flow_uuids_are_legal(tmp_path):
@@ -249,7 +378,7 @@ def test_reference_quantity_needs_actual_process_amount_and_unit_evidence(tmp_pa
     elif damage == 'dangling_process_reference':
         path = target / 'snapshots/linked-processes/p1.json'; row = json.loads(path.read_text()); row['json']['processDataSet']['processInformation']['quantitativeReference']['referenceToReferenceFlow'] = '404'; write(path, row)
         index_path = target / 'agent-review/model-process-audits.json'; index = json.loads(index_path.read_text()); index['process_audits'][0]['snapshot_sha256'] = digest(row['json']); write(index_path, index)
-        write(target / 'agent-review/process-reports/p1.json', process_report(row))
+        write(target / 'agent-review/process-reports/p1.json', process_report(row, target))
     result = report(tmp_path, store, target)
     assert result['conclusion'] == '信息不足'
     assert not result['audit_completeness']['complete']
@@ -306,16 +435,22 @@ def test_model_source_unverified_core_claims_cannot_count_as_complete(tmp_path):
     assert not result['audit_completeness']['complete']
 
 
-def test_valid_agent_model_blocker_can_propagate_process_impact(tmp_path):
+@pytest.mark.parametrize('supported', [True, False])
+def test_agent_model_blocker_needs_consistent_execution_to_propagate_process_impact(tmp_path, supported):
     store, target = case(tmp_path)
     write(target / 'precheck/linked-processes/p1.precheck.json', {'dataset': {'id': 'p1'}, 'summary': {'blocking': 1}})
     path = target / 'agent-review/agent-findings.json'; agent = json.loads(path.read_text())
     review = next(item for item in agent['rule_reviews'] if item['rule_id'] == 'model.linked_process.audit')
     review.update(verdict='fail', severity='blocking', evidence='参考过程缺少一项关键材料输入，目标产品制造模型因此低估该材料负荷。', judgment='该问题影响参考节点的模型目标清单。', suggestion='修正过程并重新核对模型目标清单。')
+    if supported:
+        row = next(r for r in agent['execution']['tiangong']['rows'] if r['rule_id'] == review['rule_id'])
+        row['verdict'] = 'fail'
+        row['objects'][0].update(steps=['pass', 'fail', 'pass'], fact=review['evidence'],
+                                  judgment=review['judgment'], action=review['suggestion'])
     write(path, agent)
     result = report(tmp_path, store, target)
-    assert result['conclusion'] == '不通过'
-    assert any(f['severity'] == 'blocking' and f['source'].startswith('agent-review') for f in result['findings'])
+    assert result['conclusion'] == ('不通过' if supported else '需人工确认')
+    assert any(f['severity'] == 'blocking' and f['source'].startswith('agent-review') for f in result['findings']) is supported
 
 
 def test_multiple_key_nodes_without_any_connection_is_incomplete_structure(tmp_path):
@@ -331,7 +466,7 @@ def test_alternative_self_consistent_old_snapshot_cannot_replace_current_materia
     old_row = process_row()
     old_row['json']['processDataSet']['exchanges']['exchange']['meanAmount'] = '2'
     write(target / 'agent-review/old-process.json', old_row)
-    write(target / 'agent-review/old-report.json', process_report(old_row))
+    write(target / 'agent-review/old-report.json', process_report(old_row, target))
     path = target / 'agent-review/model-process-audits.json'; index = json.loads(path.read_text())
     entry = index['process_audits'][0]
     entry.update(snapshot_path='agent-review/old-process.json', snapshot_sha256=digest(old_row['json']), report_path='agent-review/old-report.json')

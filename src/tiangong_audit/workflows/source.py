@@ -102,25 +102,32 @@ def fetch_sources(
         )
 
     artifacts = []
-    for index, ref in enumerate(refs, 1):
+    for ref in refs:
+        index = len(artifacts) + 1
         source_dir = target_dir / f"source-{index:03d}"
         source_dir.mkdir(parents=True, exist_ok=True)
-        source_dir_ref = _resolve_platform_source_dataset(
+        resolved = _resolve_platform_source_dataset(
             ref,
             source_dir,
             dataset_api=dataset_api,
         )
-        if platform_client and _external_doc_name(source_dir_ref.uri or source_dir_ref.locator()) and not source_dir_ref.url:
-            artifact = download_platform_external_doc(source_dir_ref, source_dir, client=platform_client)
-        else:
-            artifact = download_source_artifact(source_dir_ref, source_dir)
-        artifact = extract_source_text(artifact, source_dir)
-        manifest_payload = _artifact_manifest_payload(artifact, source_dir)
-        (source_dir / "manifest.json").write_text(
-            json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        artifacts.append(manifest_payload)
+        for source_dir_ref in resolved:
+            dest = target_dir / f"source-{len(artifacts)+1:03d}"
+            dest.mkdir(parents=True, exist_ok=True)
+            if dest != source_dir:
+                for name in ("source-dataset.json", "source-dataset-row.json"):
+                    (dest / name).write_bytes((source_dir / name).read_bytes())
+            if platform_client and _external_doc_name(source_dir_ref.uri or source_dir_ref.locator()) and not source_dir_ref.url:
+                artifact = download_platform_external_doc(source_dir_ref, dest, client=platform_client)
+            else:
+                artifact = download_source_artifact(source_dir_ref, dest)
+            artifact = extract_source_text(artifact, dest)
+            manifest_payload = _artifact_manifest_payload(artifact, dest)
+            (dest / "manifest.json").write_text(
+                json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            artifacts.append(manifest_payload)
 
     if case_store and manifest:
         manifest.set_step("sources_resolved", True)
@@ -436,13 +443,13 @@ def _resolve_platform_source_dataset(
     source_dir: Path,
     *,
     dataset_api: Any | None,
-) -> SourceRef:
+) -> list[SourceRef]:
     if dataset_api is None or not _is_platform_source_dataset_ref(ref):
-        return ref
+        return [ref]
     try:
         row = dataset_api.get_source(ref.source_id, ref.version)
     except Exception as error:  # noqa: BLE001 - preserve platform errors as source evidence.
-        return SourceRef(
+        return [SourceRef(
             source_id=ref.source_id,
             version=ref.version,
             uri=ref.uri,
@@ -451,7 +458,7 @@ def _resolve_platform_source_dataset(
             label=ref.label,
             source_type=ref.source_type,
             location=f"{ref.location}; source dataset lookup failed: {error}",
-        )
+        )]
 
     (source_dir / "source-dataset-row.json").write_text(
         json.dumps(row, ensure_ascii=False, indent=2) + "\n",
@@ -465,15 +472,18 @@ def _resolve_platform_source_dataset(
         else {}
     )
     if not source_payload:
-        return ref
+        return [ref]
     (source_dir / "source-dataset.json").write_text(
         json.dumps(source_payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     digital_refs = resolve_source_refs(source_payload)
+    attachments = {}
     for digital_ref in digital_refs:
+        if "referencetodigitalfile" not in digital_ref.location.lower():
+            continue
         if _external_doc_name(digital_ref.uri or digital_ref.locator()) or digital_ref.url or digital_ref.path:
-            return SourceRef(
+            attachments.setdefault(digital_ref.locator(), SourceRef(
                 source_id=digital_ref.source_id or ref.source_id,
                 version=digital_ref.version or ref.version,
                 uri=digital_ref.uri,
@@ -482,8 +492,8 @@ def _resolve_platform_source_dataset(
                 label=digital_ref.label or ref.label,
                 source_type=digital_ref.source_type or "source data set digital file",
                 location=digital_ref.location,
-            )
-    return ref
+            ))
+    return list(attachments.values()) or [ref]
 
 
 def _is_platform_source_dataset_ref(ref: SourceRef) -> bool:

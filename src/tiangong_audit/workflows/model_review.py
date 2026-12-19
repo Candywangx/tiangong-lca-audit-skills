@@ -10,6 +10,8 @@ from typing import Any
 
 from tiangong_audit.contracts.agent_review import required_rule_ids
 from tiangong_audit.contracts.evidence_ref import EvidenceReferenceError, resolve_evidence_ref
+from tiangong_audit.contracts.execution import execution_plan
+from tiangong_audit.contracts.rule_catalog import load_rule_catalog
 
 INDEX_PATH = 'agent-review/model-process-audits.json'
 INDEX_SCHEMA_VERSION = 'tiangong-audit-model-process-audits-v1'
@@ -90,6 +92,65 @@ def _snapshot_identity(row: dict[str, Any], process_id: str, version: str) -> bo
                 and all(value == version for value in versions))
 
 
+def _process_execution_errors(audit: dict[str, Any], row: dict[str, Any]) -> list[str]:
+    """Check the report's coverage against this snapshot, independent of ILCD trial results."""
+    execution = _dict(audit.get('execution'))
+    core = _dict(execution.get('tiangong'))
+    plan = execution_plan('process', dataset_payload(row)).get('tiangong')
+    if not plan or core.get('catalog_sha256') != plan['catalog_sha256']:
+        return ['缺少当前天工规则的过程执行记录或规则目录已变更，请按现行规则复审']
+    details = _dict(core.get('rules'))
+    if (core.get('valid') is not True or core.get('complete') is not True
+            or core.get('errors') != [] or core.get('unresolved') != []
+            or core.get('total') != len(plan['rows'])
+            or set(details) != {item['code'] for item in plan['rows']}):
+        return ['过程报告的天工规则执行记录不完整或有未解决项']
+
+    catalog = load_rule_catalog('process')
+    counts = Counter()
+    errors = []
+    for item in plan['rows']:
+        code = item['code']
+        detail = _dict(details[code])
+        screen, verdict = detail.get('screen'), detail.get('verdict')
+        if screen == 'not_triggered':
+            expected = []
+            valid = (item['mode'] == 'conditional' and item['screen'] != 'triggered'
+                     and verdict in (None, ''))
+        else:
+            expected = [obj['id'] for obj in item['objects']]
+            valid = screen == 'triggered' and bool(expected) and (
+                verdict in ('pass', 'fail')
+                or (verdict == 'not_applicable' and catalog[item['rule_id']]['allow_not_applicable'])
+            )
+        if (not valid or detail.get('rule_id') != item['rule_id']
+                or detail.get('valid') is not True or detail.get('missing') != []
+                or detail.get('unresolved') != [] or detail.get('expected') != expected
+                or detail.get('checked') != expected):
+            errors.append(f'过程报告 {code} 的触发、判定或逐对象覆盖与当前快照不符')
+            continue
+        counts[verdict or screen] += 1
+        if verdict == 'fail' and not any(
+            _dict(f).get('rule_id') == item['rule_id'] and _dict(f).get('severity') in ('blocking', 'advisory')
+            for f in _items(audit.get('findings'))
+        ):
+            errors.append(f'过程报告 {code} 的未通过判定缺少对应发现')
+    if not errors and core.get('counts') != dict(counts):
+        errors.append('过程报告的天工规则判定统计与明细不一致')
+
+    program = _dict(execution.get('program'))
+    for rule in catalog.values():
+        card = _dict(rule.get('execution'))
+        # Publication readiness is separate from content review.
+        if card.get('layer') != 'tiangong' or card.get('mode') != 'program' or card['code'] == 'P33':
+            continue
+        check = _dict(program.get(card['code']))
+        evidence = check.get('evidence')
+        if check.get('status') != 'checked' or not isinstance(evidence, str) or not evidence.strip():
+            errors.append(f"过程报告缺少已完成的程序检查及依据 {card['code']}")
+    return errors
+
+
 def _audit_report_errors(audit: dict[str, Any], entry: dict[str, Any], row: dict[str, Any], case_root: Path) -> list[str]:
     errors = []
     for key, expected in (('schema_version', 'tiangong-audit-semantic-review-v1'),
@@ -130,6 +191,8 @@ def _audit_report_errors(audit: dict[str, Any], entry: dict[str, Any], row: dict
             errors.append('legacy report needs its case-local semantic context snapshot')
     elif report_hash != expected_hash:
         errors.append('report snapshot hash mismatch')
+    if not errors:
+        errors.extend(_process_execution_errors(audit, row))
     return errors
 
 
@@ -163,6 +226,8 @@ def review_model(context: dict[str, Any], *, case_root: Path) -> tuple[list[dict
     info = _dict(_dict(dataset_payload(context.get('dataset_raw')).get('lifeCycleModelDataSet')).get('lifeCycleModelInformation'))
     nodes = _items(_dict(_dict(info.get('technology')).get('processes')).get('processInstance'))
     reference = _dict(info.get('quantitativeReference')).get('referenceToReferenceProcess')
+    if type(reference) is int and reference >= 0:
+        reference = str(reference)
     if not _dict(_dict(info.get('dataSetInformation')).get('name')).get('baseName') or not nodes or not isinstance(reference, str) or not reference:
         add('model.core.input_coverage', 'input_gap', '模型目标 / 定量参考 / processInstance',
             '缺少可核查的模型名称、参考过程实例或完整实例表。', '提供实际模型目标、定量参考与实例表；仅名称和过程引用不能支持完整审核。')
@@ -264,7 +329,10 @@ def review_model(context: dict[str, Any], *, case_root: Path) -> tuple[list[dict
                 if not numeric:
                     add('model.linked_process.role_match', 'manual_review', location, '非关键过程基准量尚不能解释。', '核查该非关键过程的基准流、缩放和连接角色。')
                 continue
-            audit = _read_object(entry.get('report_path'), case_root)
+            report_path = entry.get('report_path')
+            if not isinstance(report_path, str) or not report_path.strip():
+                raise ValueError('关联过程尚未提供完整语义审核报告路径（report_path）')
+            audit = _read_object(report_path, case_root)
             errors = _audit_report_errors(audit, entry, row, case_root)
             if errors:
                 raise ValueError('; '.join(errors))
@@ -275,8 +343,10 @@ def review_model(context: dict[str, Any], *, case_root: Path) -> tuple[list[dict
                     add('model.core.input_coverage', 'input_gap', location, '参考过程缺少可解释的定量参考、基准交换数量或有证据的单位。', '提供关联过程的定量参考、交换数量，以及流/属性/单位依据的引用。')
                 elif not numeric:
                     add('model.goal.consistency', 'manual_review', location, '基准交换数量无法按固定正数解释。', '核查基准交换数量和模型缩放关系。')
-            if any(_dict(item).get('severity') in ('blocking', 'manual_review', 'input_gap') for item in audit.get('findings', [])):
-                add('model.linked_process.audit', 'manual_review', location, '关联过程已审报告存在可能影响模型的发现，影响尚需逐项解释。', '由 Agent 说明过程问题对模型角色、数量和边界的影响；有充分证据时另给模型级判断。')
+            if audit['conclusion'] != '通过' or any(
+                _dict(item).get('severity') in ('blocking', 'manual_review', 'input_gap') for item in audit['findings']
+            ):
+                add('model.linked_process.audit', 'manual_review', location, f"关联过程报告结论为“{audit['conclusion']}”，其结论或发现对模型的影响尚需核实。", '由 Agent 说明过程问题对模型角色、数量和边界的影响；有充分证据时另给模型级判断。')
         except (OSError, ValueError) as error:
             add('model.linked_process.audit', 'input_gap', location, f'关联过程审核证据不完整：{error}', '提供与当前ID、版本和快照hash绑定的完整过程语义审核报告。')
 

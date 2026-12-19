@@ -85,8 +85,8 @@ uv run python -m tiangong_audit.cli source attach-extraction \
 
 **b) 理解规则后判断** → 写 `agent-review/agent-findings.json`
 
-把 `agent-findings.template.json` 填完（或用 `agent-findings template` 重新生成）：
-每条必审规则给 `pass / fail / cannot_judge`，pass/fail 必须带证据引用。写完校验：
+将 `agent-findings.template.json` 另存为 `agent-findings.json` 后填写（或用 `agent-findings template` 重新生成）。
+逐项填写天工和 ILCD 两层执行底稿，参见[输入契约](../skill/tiangong-lca-audit/references/input-contract.md#逐项执行底稿)。每个条件需要筛查依据，每个对象保留分步判断。写完校验并核对报告中的程序检查与缺口。
 
 ```bash
 uv run python -m tiangong_audit.cli agent-findings validate --review-id "<review_id>"

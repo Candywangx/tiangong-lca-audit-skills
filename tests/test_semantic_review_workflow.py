@@ -7,6 +7,8 @@ import pytest
 
 from tiangong_audit.case_store import CaseStore
 from tiangong_audit.contracts.agent_review import required_rule_ids
+from tiangong_audit.contracts.execution import execution_plan
+from tiangong_audit.contracts.rule_catalog import DEFAULT_RULES_DIR
 from tiangong_audit.workflows import semantic_review
 from tiangong_audit.workflows.semantic_review import MAX_CONTEXT_TEXT_CHARS
 from tiangong_audit.workflows.semantic_review import _source_conflict_severity
@@ -733,13 +735,16 @@ def test_invalid_agent_findings_block_pass_with_input_gap(tmp_path):
     )
 
 
-def _write_clear_title_check(case_root: Path) -> None:
+def _write_clear_title_check(case_root: Path, raw: dict | None = None) -> None:
     row = {
         "id": "dataset-1", "version": "01.01.000",
         "json": {"processDataSet": {"processInformation": {"dataSetInformation": {
             "name": {"baseName": [{"@xml:lang": "zh", "#text": "叶片制造"}]}
         }}}},
     }
+
+    if raw is not None:
+        row['json'] = raw
 
     class SearchAPI:
         def search_title(self, dataset_type, language, title):
@@ -762,12 +767,17 @@ def _create_clean_process_case(tmp_path: Path, *, extracted_text: str = "blade m
         name_en="Blades manufacture",
     )
     case_root = tmp_path / "cases" / manifest.case_dir
-    _write_clear_title_check(case_root)
-    _write_json(
-        case_root / "snapshots/dataset.raw.json",
+    _write_clear_title_check(case_root,
         {"processDataSet": {"processInformation": {"dataSetInformation": {
             "name": {"baseName": [{"@xml:lang": "zh", "#text": "叶片制造"}]}
-        }}}},
+        }}, "modellingAndValidation": {
+            "LCIMethodAndAllocation": {"typeOfDataSet": "Unit process, single operation"},
+            "dataSourcesTreatmentAndRepresentativeness": {
+                "dataCutOffAndCompletenessPrinciples": "已复核全部原料与能耗，无截断。"}},
+        "exchanges": {"exchange": {"@dataSetInternalID": "0", "exchangeDirection": "Output",
+            "referenceToFlowDataSet": {"@refObjectId": "f1", "@version": "v1"},
+            "flowDataSet": {"flowInformation": {"dataSetInformation": {"UUID": "f1"}},
+                "administrativeInformation": {"publicationAndOwnership": {"dataSetVersion": "v1"}}}}}}},
     )
     _write_json(
         case_root / "precheck/precheck.json",
@@ -828,6 +838,21 @@ def _write_agent_findings(
         "rule_reviews": rule_reviews,
         "additional_findings": [],
     }
+    raw = json.loads((case_root / "snapshots/dataset.raw.json").read_text())
+    payload["execution"] = execution_plan("process", raw)
+    reviews = {review["rule_id"]: review for review in rule_reviews}
+    for layer in payload["execution"].values():
+        for row in layer["rows"]:
+            row.update(reason="合成过程范围", evidence_refs=["snapshots/dataset.raw.json"])
+            if row["mode"] == "conditional":
+                row.update(screen="not_triggered", objects=[])
+                continue
+            outcome = reviews.get(row["rule_id"], {}).get("verdict", "pass")
+            row["verdict"] = outcome
+            step = "skipped" if outcome == "not_applicable" else outcome
+            for obj in row["objects"]:
+                obj.update(steps=[step] * 3, fact="合成数据", judgment="核对原始交换",
+                           action="按证据处理", evidence_refs=row["evidence_refs"])
     _write_json(case_root / "agent-review/agent-findings.json", payload)
 
 
@@ -844,15 +869,8 @@ def _write_skill_contract_files(root: Path) -> None:
         "skill/tiangong-lca-audit/references/audit-policy.md": "# Policy\n",
         "skill/tiangong-lca-audit/references/output-contract.md": "# Output\n",
         "skill/tiangong-lca-audit/references/process-audit.md": "# Process\n",
-        "skill/tiangong-lca-audit/rules/common.json": {
-            "schema_version": "rules-v1",
-            "rules": [{"id": "common.language.semantic_consistency"}],
-        },
-        "skill/tiangong-lca-audit/rules/process.json": {
-            "schema_version": "rules-v1",
-            "dataset_type": "process",
-            "rules": [{"id": "process.flow.semantic_match"}],
-        },
+        **{f"skill/tiangong-lca-audit/rules/{filename}": (DEFAULT_RULES_DIR / filename).read_text()
+           for filename in ("common.json", "process.json")},
     }
     for relative_path, value in files.items():
         path = root / relative_path
@@ -861,6 +879,24 @@ def _write_skill_contract_files(root: Path) -> None:
             path.write_text(value, encoding="utf-8")
         else:
             path.write_text(json.dumps(value, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("fault", ["missing", "legacy", "duplicate"])
+def test_execution_catalog_cannot_be_silently_bypassed(tmp_path, fault):
+    _write_skill_contract_files(tmp_path)
+    store, _ = _create_clean_process_case(tmp_path)
+    path = tmp_path / "skill/tiangong-lca-audit/rules/process.json"
+    bundle = json.loads(path.read_text())
+    if fault == "missing":
+        bundle["rules"].pop()
+    elif fault == "legacy":
+        for rule in bundle["rules"]:
+            del rule["execution"]
+    else:
+        bundle["rules"][1]["execution"]["code"] = bundle["rules"][0]["execution"]["code"]
+    _write_json(path, bundle)
+    with pytest.raises(ValueError, match="审核执行规则目录"):
+        semantic_review("review-1", root=tmp_path, batch_id="b-1", case_store=store)
 
 
 def _write_json(path: Path, value: object) -> None:

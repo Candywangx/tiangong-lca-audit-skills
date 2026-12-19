@@ -208,6 +208,11 @@ def test_custom_catalog_drives_template_precheck_and_semantic_coverage_dynamical
     from tiangong_audit.workflows.semantic_review import _agent_review_findings
     rules_dir = tmp_path / 'rules'
     shutil.copytree(ROOT / 'skill/tiangong-lca-audit/rules', rules_dir)
+    common = rules_dir / 'common.json'
+    shared = json.loads(common.read_text())
+    for rule in shared['rules']:
+        rule['agent_review_required'] = False
+    common.write_text(json.dumps(shared))
     path = rules_dir / 'process.json'
     catalog = json.loads(path.read_text())
     for rule in catalog['rules']:
@@ -220,7 +225,7 @@ def test_custom_catalog_drives_template_precheck_and_semantic_coverage_dynamical
     dataset = normalize_dataset(json.loads((ROOT / 'tests/fixtures/projected-api/process-audit-input-projected.json').read_text()))
     assert run_deterministic_checks(dataset, rules_dir=rules_dir)['semantic_review']['required_rule_ids'] == ['process.object.consistency']
     payload = _valid_payload()
-    payload['rule_reviews'] = payload['rule_reviews'][:1]
+    payload['rule_reviews'] = [r for r in payload['rule_reviews'] if r['rule_id'] == 'process.object.consistency']
     assert _agent_review_findings(payload, agent_review_present=True, dataset_type='process', rules_dir=rules_dir)[1]['valid']
     catalog['rules'][0]['agent_review_required'] = True
     path.write_text(json.dumps(catalog))

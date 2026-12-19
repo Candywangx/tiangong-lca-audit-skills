@@ -19,6 +19,7 @@ description: "审核天工 LCA 过程或模型数据集，检查必填内容、�
    - 过程数据集读取 `references/process-audit.md` 和 `rules/process.json`。
    - 模型数据集读取 `references/model-audit.md` 和 `rules/model.json`；关键关联过程必须复用过程审核。
    - 两类审核都读取 `references/audit-policy.md` 和 `rules/common.json`。
+   - 按适用目录中各条 `execution` 卡片逐步审核，按 `references/input-contract.md` 的「逐项执行底稿」填写两层记录。先筛查情景和条件，再展开触发项。原有必审列表只覆盖天工常规项，不能代替完整底稿。
 7. **形成发现**：每条发现必须能指回具体字段、source 页码或数据；不能验证的判断标为人工确认或信息缺口。对预检输出 `required_rule_ids` 中的每条必审判断型规则，必须在 `agent-review/agent-findings.json` 逐条写下 pass/fail/cannot_judge/not_applicable 结论（pass/fail 必须带证据和 `evidence_refs`），可先用 `agent-findings template` 生成清单，写完用 `agent-findings validate` 校验；缺失或不完整的复核会使 semantic-review 无法形成"通过"结论。
 8. **聚合结论**：按 `references/audit-policy.md` 的结论规则生成通过、不通过、信息不足或需人工确认。
 9. **编写输出**：读取 `references/output-contract.md`；批量审核时逐条生成独立报告，按该契约保留平台意见标识、排序并改写为提交者可以直接执行的中文；输出前核对与证据型报告和本地意见草稿的一致性。

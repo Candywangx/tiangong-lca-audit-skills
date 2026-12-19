@@ -182,6 +182,9 @@ def _dict_to_source_ref(value: dict[str, Any], location: str, parent_key: str) -
 
 
 def _nested_uri(value: Any) -> str:
+    if isinstance(value, list):
+        # _walk visits each attachment. A stringified array is not a URI.
+        return ""
     if isinstance(value, dict):
         return _string_value(value.get("@uri") or value.get("uri") or value.get("url"))
     return _string_value(value)

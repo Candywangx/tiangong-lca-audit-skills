@@ -12,6 +12,9 @@ from tiangong_audit.contracts.agent_review import (
     admit_agent_findings,
 )
 from tiangong_audit.contracts.evidence_ref import EvidenceReferenceError, resolve_evidence_ref
+from tiangong_audit.contracts.execution import review_execution
+from tiangong_audit.contracts.rule_catalog import load_rule_catalog
+from tiangong_audit.rule_engine.program_checks import program_checks
 from tiangong_audit.contracts.related_artifact import (
     RELATED_ARTIFACTS_RELATIVE_PATH,
     related_artifact_key,
@@ -106,6 +109,15 @@ def semantic_review(
 
     first_precheck = _read_optional_json(case_root / "precheck" / "precheck.json", default={})
     dataset_type = manifest.dataset_type or str(first_precheck.get("dataset_type") or "")
+    if dataset_type in ("process", "model"):
+        rules_dir = rules_dir or root / "skill/tiangong-lca-audit/rules"
+        catalog = load_rule_catalog(dataset_type, rules_dir=rules_dir)
+        cards = [r.get("execution") or {} for r in catalog.values()]
+        if (not catalog.keys() >= load_rule_catalog(dataset_type).keys()
+                or any(not c.get("code") or c.get("layer") not in {"tiangong", "ilcd"}
+                       or c.get("mode") not in {"always", "conditional", "program"} for c in cards)
+                or len({c["code"] for c in cards}) != len(cards)):
+            raise ValueError("审核执行规则目录缺失、重复或版本过旧，请恢复完整规则目录。")
     context = build_semantic_context(
         root=root,
         case_root=case_root,
@@ -133,6 +145,15 @@ def semantic_review(
         expected_review_id=manifest.review_id, expected_dataset_id=manifest.dataset_id,
         expected_version=manifest.version, expected_snapshot_sha256=snapshot_sha256,
     )
+    execution = {}
+    if dataset_type in ("process", "model"):
+        execution = review_execution(
+            agent_review if isinstance(agent_review, dict) else {}, dataset_type, context["dataset_raw"],
+            case_root=case_root, rules_dir=rules_dir,
+        )
+        invalid = {record["rule_id"] for record in execution["tiangong"]["rules"].values()
+                   if not record["valid"]}
+        agent_findings = [f for f in agent_findings if f["rule_id"] not in invalid]
     findings = [
         _normalize_precheck_finding(item, index=index)
         for index, item in enumerate(precheck.get("findings", []))
@@ -140,6 +161,20 @@ def semantic_review(
     ]
     findings.extend(source_admission_findings)
     findings.extend(agent_findings)
+    # A negative keyword search is only a cue to verify the retained flows.
+    # P04's supported assessment, if present, is already in agent_findings.
+    cue = "process.type.partly_terminated_evidence"
+    cue_valid = not execution or execution["tiangong"]["rules"].get("P04", {}).get("valid")
+    assessed = cue_valid and agent_review_summary["valid"] and any(
+        review.get("rule_id") == cue for review in (agent_review or {}).get("rule_reviews", [])
+    )
+    if assessed:
+        findings = [f for f in findings if not (f["source"] == "precheck" and f["rule_id"] == cue)]
+    else:
+        for item in findings:
+            if item["source"] == "precheck" and item["rule_id"] == cue:
+                item.update(severity="manual_review", platform_actionable=False,
+                            impact=_impact("manual_review"), suggestion="审核方对照背景展开和保留交换复核 P04。")
     source_findings = _source_findings(
         source_checks, source_artifacts, source_documents,
         reviewed_findings=agent_findings, case_root=case_root,
@@ -193,6 +228,29 @@ def semantic_review(
             audit_completeness["complete"] = False
             audit_completeness["core_review_complete"] = False
             audit_completeness["missing"].append("model_full_review_incomplete")
+    if execution:
+        core = execution["tiangong"]
+        if not core["complete"]:
+            audit_completeness["missing"].append("tiangong_execution_incomplete")
+        program = program_checks(
+            dataset_type, context["dataset_raw"], precheck, case_root, findings,
+            core_complete=core["complete"] and audit_completeness["complete"],
+        )
+        execution["program"] = program
+        expected = {card["code"] for card in cards if card["mode"] == "program"}
+        if set(program) != expected:
+            raise ValueError(f"程序检查与审核规则不一致，差异为 {sorted(expected ^ set(program))}")
+        # Publication readiness alone does not block a content review.
+        for code, item in program.items():
+            if code not in {"C05", "P33"} and item["status"] != "checked":
+                audit_completeness["missing"].append(f"program_review_{code}")
+        if audit_completeness["missing"]:
+            audit_completeness["complete"] = audit_completeness["core_review_complete"] = False
+            if model_review_summary is not None:
+                model_review_summary["complete"] = False
+            if program["C05"]["status"] == "checked":
+                program["C05"] = {"status": "review", "evidence": "程序检查仍有待核事项。",
+                                  "action": "核对覆盖清单，限制结论范围。"}
     conclusion = _reconcile_conclusion(
         _conclusion(summary),
         source_consistency=source_consistency,
@@ -221,6 +279,7 @@ def semantic_review(
         "rule_compliance": rule_compliance,
         "agent_review": agent_review_summary,
         "audit_completeness": audit_completeness,
+        "execution": execution,
         "source_summary": source_summary,
         "source_limitations": limitations,
         "semantic_context_summary": context_summary,
@@ -328,6 +387,25 @@ def render_semantic_review(result: dict[str, Any]) -> str:
         f"- 状态统计：{json.dumps(result['source_summary'].get('check_status_counts', {}), ensure_ascii=False, sort_keys=True)}",
         "",
     ]
+    execution = result.get("execution") or {}
+    if execution:
+        lines.extend(["### 逐项执行与适用范围", ""])
+        labels = {"pass": "符合", "fail": "偏差", "missing": "记录未完成",
+                  "cannot_judge": "待核", "not_applicable": "不适用", "not_triggered": "未触发"}
+        for layer, title in (("tiangong", "天工专业审核"), ("ilcd", "ILCD 试评（独立列示）")):
+            entry = execution[layer]
+            counts = "、".join(f"{labels.get(k, k)} {v}" for k, v in entry["counts"].items())
+            lines.append(f"- {title}共 {entry['total']} 条，{counts}。")
+            for state in ("fail", "cannot_judge"):
+                codes = [k for k, v in entry["rules"].items() if v["valid"] and v["verdict"] == state]
+                if codes:
+                    lines.append(f"  - {labels[state]}　{'、'.join(codes)}")
+            if entry["errors"]:
+                lines.append(f"  - 留痕校验发现 {len(entry['errors'])} 项问题，详见同目录 JSON。")
+        lines.extend(["", "### 程序检查", ""])
+        for code, row in execution["program"].items():
+            lines.append(f"- {code}　{row['status']}　{row['evidence']} {row['action']}")
+        lines.extend(["", "逐项证据见 [审核底稿](../agent-review/agent-findings.json)。ILCD 试评不单独决定天工结论。", ""])
     for severity in SEVERITIES:
         severity_findings = [item for item in result["findings"] if item["severity"] == severity]
         if not severity_findings:
@@ -1524,7 +1602,7 @@ def _semantic_context_summary(context: dict[str, Any]) -> dict[str, Any]:
 
 def _read_source_artifacts(case_root: Path) -> list[dict[str, Any]]:
     artifacts = []
-    for path in sorted((case_root / "sources").glob("source-*/manifest.json")):
+    for path in sorted((case_root / "sources").glob("*/manifest.json")):
         try:
             relative = path.resolve().relative_to(case_root.resolve())
             resolve_evidence_ref(relative.as_posix(), case_root=case_root)
@@ -1644,6 +1722,6 @@ def _case_path_label(path: Path, root: Path) -> str:
 
 def _case_relative_path(path: Path, case_root: Path) -> str:
     try:
-        return str(Path(path).relative_to(case_root))
+        return str(Path(path).resolve().relative_to(case_root.resolve()))
     except ValueError:
         return str(path)

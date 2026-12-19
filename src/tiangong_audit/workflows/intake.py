@@ -189,6 +189,7 @@ def intake_review(
             dataset_type=dataset_type,
             dataset_version=version,
             dataset_snapshot_sha256=snapshot_sha256,
+            dataset_raw=dataset_payload,
         ),
     )
     manifest.artifacts["agent_findings_template"] = _case_path_label(template_path, root)

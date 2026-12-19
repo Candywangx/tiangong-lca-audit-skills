@@ -562,6 +562,7 @@ def test_dataset_api_searches_exact_title_in_dataset_json(dataset_type, table, c
     session.responses.append(([], 200))
     if dataset_type == DatasetType.MODEL:
         session.responses.append(([], 200))
+    session.responses.extend([([], 200)] * (2 if dataset_type == DatasetType.MODEL else 1))
     api = DatasetAPI(make_client(session))
 
     rows = api.search_title(dataset_type, "zh", "单晶硅棒")
@@ -582,16 +583,30 @@ def test_dataset_api_title_search_reads_until_an_empty_page():
     session = FakeSession([{"id": "current"}, {"id": "other"}])
     session.responses.append(([{"id": "third"}], 200))
     session.responses.append(([], 200))
+    session.responses.append(([], 200))
     api = DatasetAPI(make_client(session))
 
     rows = api.search_title(DatasetType.PROCESS, "zh", "单晶硅棒")
 
     assert [row["id"] for row in rows] == ["current", "other", "third"]
-    assert [call[2]["params"]["offset"] for call in session.calls] == [0, 2, 3]
+    assert [call[2]["params"]["offset"] for call in session.calls] == [0, 2, 3, 0]
+
+
+def test_title_search_checks_singleton_and_array_even_when_both_match():
+    session = QueuedFakeSession(
+        ([{"id": "one", "version": "1"}], 200), ([], 200),
+        ([{"id": "two", "version": "1"}], 200), ([], 200),
+    )
+    rows = DatasetAPI(make_client(session)).search_title("process", "en", "Mill")
+    assert [row["id"] for row in rows] == ["one", "two"]
+    single = json.loads(session.calls[2][2]["params"]["json"][3:])
+    data = single["processDataSet"]["processInformation"]["dataSetInformation"]
+    assert data["name"]["baseName"] == {"@xml:lang": "en", "#text": "Mill"}
 
 
 def test_model_title_search_includes_json_metadata_column():
-    session = QueuedFakeSession(([], 200), ([{"id": "model-1", "version": "01.00.000"}], 200), ([], 200))
+    session = QueuedFakeSession(([], 200), ([{"id": "model-1", "version": "01.00.000"}], 200),
+                                ([], 200), ([], 200), ([], 200))
     api = DatasetAPI(make_client(session))
 
     rows = api.search_title(DatasetType.MODEL, "zh", "水泥生命周期模型")

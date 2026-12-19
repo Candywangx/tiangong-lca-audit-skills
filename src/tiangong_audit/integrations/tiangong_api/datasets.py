@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from itertools import product
 from typing import Any
 
 from .client import TiangongAPIClient, TiangongAPIError
@@ -75,7 +76,12 @@ class DatasetAPI:
             }
         }
         matches: dict[tuple[str, str], dict[str, Any]] = {}
-        for column in columns:
+        # Single-language ILCD names may be encoded as one object. JSONB
+        # containment does not equate that shape to a one-element array.
+        names = fragment[wrapper][info]["dataSetInformation"]["name"]
+        localized = names["baseName"][0]
+        for value, column in product(([localized], localized), columns):
+            names["baseName"] = value
             offset = 0
             while True:
                 page = self.client.select(

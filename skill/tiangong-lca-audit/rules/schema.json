@@ -24,6 +24,7 @@
       "type": "object",
       "required": [
         "id",
+        "execution",
         "dimension",
         "agent_review_required",
         "allow_not_applicable",
@@ -37,6 +38,7 @@
       ],
       "properties": {
         "id": {"type": "string", "pattern": "^[a-z]+(\\.[a-z0-9_]+)+$"},
+        "execution": {"$ref": "#/$defs/execution"},
         "agent_review_required": {"type": "boolean"},
         "allow_not_applicable": {"type": "boolean"},
         "dimension": {"type": "string", "minLength": 1},
@@ -58,6 +60,73 @@
           "type": "array",
           "items": {"$ref": "#/$defs/standard_ref"}
         }
+      },
+      "if": {"properties": {"execution": {"properties": {"layer": {"const": "ilcd"}}}}},
+      "then": {
+        "properties": {
+          "id": {"pattern": "^ilcd\\."},
+          "rule_type": {"const": "judgment"},
+          "severity": {"const": "manual_review"},
+          "agent_review_required": {"const": false},
+          "allow_not_applicable": {"const": false},
+          "execution": {
+            "properties": {
+              "code": {"pattern": "^N"},
+              "mode": {"enum": ["always", "conditional"]}
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "id": {"not": {"pattern": "^ilcd\\."}},
+          "execution": {"properties": {"code": {"pattern": "^[CPM]"}}}
+        }
+      },
+      "additionalProperties": false
+    },
+    "code": {"type": "string", "pattern": "^[CPMN][0-9]{2}$"},
+    "text": {"type": "string", "pattern": "\\S"},
+    "execution": {
+      "type": "object",
+      "required": [
+        "code", "title", "layer", "mode", "unit", "trigger", "evidence", "steps",
+        "calculation", "pass", "issue", "missing", "exception", "remedy", "roles",
+        "example", "related", "reference", "strength"
+      ],
+      "properties": {
+        "code": {"$ref": "#/$defs/code"},
+        "title": {"$ref": "#/$defs/text"},
+        "layer": {"enum": ["tiangong", "ilcd"]},
+        "mode": {"enum": ["always", "conditional", "program"]},
+        "unit": {"$ref": "#/$defs/text"},
+        "trigger": {"$ref": "#/$defs/text"},
+        "evidence": {"$ref": "#/$defs/text"},
+        "steps": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/text"},
+          "minItems": 3,
+          "maxItems": 3,
+          "uniqueItems": true
+        },
+        "calculation": {"$ref": "#/$defs/text"},
+        "pass": {"$ref": "#/$defs/text"},
+        "issue": {"$ref": "#/$defs/text"},
+        "missing": {"$ref": "#/$defs/text"},
+        "exception": {"$ref": "#/$defs/text"},
+        "remedy": {"$ref": "#/$defs/text"},
+        "roles": {"$ref": "#/$defs/text"},
+        "example": {"$ref": "#/$defs/text"},
+        "related": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/code"},
+          "uniqueItems": true
+        },
+        "reference": {
+          "$ref": "#/$defs/text",
+          "description": "ILCD Handbook, General guide for Life Cycle Assessment — Detailed guidance (March 2010, first edition, EUR 24708 EN). Clause, printed page and PDF page."
+        },
+        "strength": {"$ref": "#/$defs/text"}
       },
       "additionalProperties": false
     },

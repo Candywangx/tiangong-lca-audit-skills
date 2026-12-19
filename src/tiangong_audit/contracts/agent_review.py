@@ -5,6 +5,7 @@ from typing import Any
 from pathlib import Path
 
 from .evidence_ref import EvidenceReferenceError, resolve_evidence_ref
+from .execution import execution_plan
 from .finding import VALID_SEVERITIES
 from .rule_catalog import RequiredRuleIds, load_rule_catalog, required_rule_ids
 
@@ -61,6 +62,7 @@ def new_agent_findings_template(
     dataset_type: str = "",
     dataset_version: str = "",
     dataset_snapshot_sha256: str = "",
+    dataset_raw: dict | None = None,
     rules_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Scaffold an agent-findings.json with every required rule pending.
@@ -79,6 +81,8 @@ def new_agent_findings_template(
         "dataset_type": dataset_type,
         "reviewed_by": "",
         "source_documents_read": [],
+        **({"execution": execution_plan(dataset_type, dataset_raw, rules_dir=rules_dir)}
+           if dataset_raw is not None and dataset_type in ("process", "model") else {}),
         "rule_reviews": [
             {
                 "rule_id": rule_id,
@@ -180,6 +184,8 @@ def admit_agent_findings(payload: Any, *, dataset_type: str = "", rules_dir: Pat
             errors.append(f"{label}: rule_id is required")
         else:
             ids.setdefault(rule_id, []).append(index)
+            if _is_trial(rule_id):
+                errors.append(f"{label}: ILCD trial belongs only in execution.ilcd")
         verdict = item.get("verdict")
         if not isinstance(verdict, str) or verdict not in VALID_VERDICTS:
             errors.append(f"{label} ({rule_id}): verdict must be one of {', '.join(VALID_VERDICTS)}; got {verdict!r}")
@@ -220,6 +226,8 @@ def admit_agent_findings(payload: Any, *, dataset_type: str = "", rules_dir: Pat
         if not isinstance(item, dict):
             result.additional_finding_errors[index] = [f"{label} must be an object"]
             continue
+        if _is_trial(item.get("rule_id")):
+            errors.append(f"{label}: ILCD trial belongs only in execution.ilcd")
         if not isinstance(item.get("severity"), str) or item["severity"] not in VALID_SEVERITIES:
             errors.append(f"{label}: severity must be one of {sorted(VALID_SEVERITIES)}")
         for key in ("location", "evidence", "judgment", "suggestion"):
@@ -238,6 +246,11 @@ def admit_agent_findings(payload: Any, *, dataset_type: str = "", rules_dir: Pat
     covered = {reviews[i]["rule_id"] for i in result.accepted_rule_review_indexes}
     result.missing_required_rule_ids = [rule_id for rule_id in required_rule_ids(effective_type, rules_dir=rules_dir) if rule_id not in covered]
     return result
+
+
+def _is_trial(rule_id: Any) -> bool:
+    value = str(rule_id or "").strip().lower()
+    return value.startswith("ilcd.") or (value.startswith("n") and value[1:].isdigit())
 
 
 def validate_agent_findings(payload: Any, *, dataset_type: str = "", rules_dir: Path | None = None, case_root: Path | None = None, expected_review_id: str | None = None, expected_dataset_id: str | None = None, expected_version: str | None = None, expected_snapshot_sha256: str | None = None) -> list[str]:

@@ -1,6 +1,8 @@
 import json
+from collections import Counter
 from pathlib import Path
 
+from tiangong_audit.contracts.rule_catalog import load_rule_catalog
 from tiangong_audit.rule_engine import (
     RUNTIME_RULE_BINDINGS,
     runtime_rule_ids,
@@ -11,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RULES = ROOT / "skill/tiangong-lca-audit/rules"
 REQUIRED_RULE_FIELDS = {
     "id",
+    "execution",
     "dimension",
     "rule_type",
     "severity",
@@ -62,6 +65,68 @@ def test_rule_catalog_has_explicit_schema_asset():
     assert "rule" in schema["$defs"]
     required_rule_fields = set(schema["$defs"]["rule"]["required"])
     assert REQUIRED_RULE_FIELDS <= required_rule_fields
+
+
+def test_execution_cards_are_complete_unique_and_cross_referenced():
+    schema = json.loads((RULES / "schema.json").read_text(encoding="utf-8"))
+    fields = set(schema["$defs"]["execution"]["required"])
+    assert fields == set(schema["$defs"]["execution"]["properties"])
+    cards = [rule["execution"] for payload in load_rules() for rule in payload["rules"]]
+    expected = {
+        f"{prefix}{index:02d}"
+        for prefix, count in (("C", 5), ("P", 33), ("M", 7), ("N", 20))
+        for index in range(1, count + 1)
+    }
+    assert Counter(card["code"] for card in cards) == Counter(expected)
+    assert Counter(card["mode"] for card in cards) == {"always": 27, "conditional": 31, "program": 7}
+    for card in cards:
+        assert set(card) == fields
+        for field in fields - {"steps", "related"}:
+            assert isinstance(card[field], str) and card[field].strip(), (card["code"], field)
+        assert len(card["steps"]) == len(set(card["steps"])) == 3
+        assert all(step.strip() and step[0] not in "①②③" for step in card["steps"])
+        assert len(card["related"]) == len(set(card["related"]))
+        assert set(card["related"]) <= expected - {card["code"]}
+        assert "印刷页" in card["reference"] and "PDF 页序" in card["reference"]
+
+
+def test_execution_scopes_match_audit_plan():
+    for dataset, prefix, modes, trials in (
+        ("process", "P", {"always": 21, "conditional": 30, "program": 6}, 19),
+        ("model", "M", {"always": 8, "conditional": 14, "program": 3}, 13),
+    ):
+        rules = load_rule_catalog(dataset).values()
+        cards = [rule["execution"] for rule in rules]
+        assert all(rule["agent_review_required"] == (
+            rule["execution"]["layer"] == "tiangong" and rule["execution"]["mode"] == "always"
+        ) for rule in rules)
+        assert Counter(card["mode"] for card in cards) == modes
+        assert sum(card["layer"] == "ilcd" for card in cards) == trials
+        assert {card["code"][0] for card in cards} == {"C", prefix, "N"}
+        exempt = {rule["execution"]["code"] for rule in rules if rule["allow_not_applicable"]}
+        assert exempt == ({"P10", "P28"} if dataset == "process" else set())
+
+
+def test_ilcd_is_separate_from_tiangong_dispositions():
+    for payload in load_rules():
+        for rule in payload["rules"]:
+            card = rule["execution"]
+            if not card["code"].startswith("N"):
+                assert card["layer"] == "tiangong"
+                assert not rule["id"].startswith("ilcd.")
+                continue
+            assert card["layer"] == "ilcd"
+            assert rule["id"].startswith("ilcd.")
+            assert rule["rule_type"] == "judgment"
+            assert rule["severity"] == "manual_review"
+            assert not rule["agent_review_required"] and not rule["allow_not_applicable"]
+            assert card["mode"] == ("always" if card["code"] in {"N01", "N02"} else "conditional")
+            # The compatibility fields must not drift from the trial execution card.
+            assert rule["condition"] == card["trigger"]
+            assert rule["evidence_required"] == [card["evidence"]]
+            assert rule["decision"] == card["issue"]
+            assert rule["suggestion"] == card["remedy"]
+            assert rule["exceptions"] == [card["exception"]]
 
 
 def test_process_and_model_define_core_dimensions():
@@ -141,11 +206,12 @@ def test_guardrail_catalog_is_structurally_valid():
 
 
 def test_model_mandatory_dimensions_include_semantic_connectivity():
-    from tiangong_audit.contracts.rule_catalog import load_rule_catalog, required_rule_ids
+    from tiangong_audit.contracts.rule_catalog import required_rule_ids
     assert set(required_rule_ids("model")) == {
+        "common.evidence.boundary",
         "model.goal.consistency", "model.structure.connectivity",
         "model.linked_process.role_match", "model.linked_process.audit",
         "model.overall.boundary_method", "model.metadata.goal_scope_quality",
     }
     assert load_rule_catalog("model")["model.structure.connectivity"]["rule_type"] == "judgment"
-    assert len(required_rule_ids("process")) == 13
+    assert len(required_rule_ids("process")) == 19

@@ -535,7 +535,8 @@ def _check_reference_output_mass_attribute(dataset: dict[str, Any]) -> list[dict
             small_count = amount is not None and float(amount) <= 10
         except (TypeError, ValueError):
             small_count = False
-        if re.search(r"item|\bpcs?\b|片", label_text, re.IGNORECASE) or small_count:
+        unit = _flatten_text(item.get("unit")).strip()
+        if re.search(r"item|\bpcs?\b|片|件", unit or label_text, re.IGNORECASE) or (not unit and small_count):
             item_reference = True
             break
 

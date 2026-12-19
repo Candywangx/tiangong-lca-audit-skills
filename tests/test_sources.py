@@ -233,6 +233,27 @@ def test_download_and_extract_local_text_source(tmp_path):
     assert "tap water production" in extracted.read_text(encoding="utf-8")
 
 
+def test_source_with_separate_main_and_supplement_preserves_both(tmp_path):
+    class Client:
+        def select(self, *args, **kwargs):
+            files = [{"@uri": f"../external_docs/{name}.txt"} for name in ("main", "supplement")]
+            return [{"json": {"sourceDataSet": {"sourceInformation": {
+                "dataSetInformation": {"referenceToDigitalFile": files}}}}}]
+
+        def download_external_doc(self, name, target):
+            target.write_text(name)
+            return {"content_type": "text/plain", "path": str(target)}
+
+    ref = {"@type": "source data set", "@refObjectId": "s", "@version": "v"}
+    fetch_sources({"referenceToDataSource": ref}, root=tmp_path, platform_client=Client(), output_dir=tmp_path)
+    for index, name in enumerate(("main", "supplement"), 1):
+        source = tmp_path / f"source-{index:03d}"
+        info = json.loads((source / "manifest.json").read_text())
+        assert info["ref"]["source_id"] == "s"
+        assert info["ref"]["uri"] == f"../external_docs/{name}.txt"
+        assert name in (source / "extracted.md").read_text()
+
+
 def test_fetch_sources_traces_platform_source_dataset_and_writes_claims(tmp_path):
     class FakeClient:
         def __init__(self):

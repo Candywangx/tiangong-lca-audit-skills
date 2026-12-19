@@ -110,6 +110,7 @@ REQUIRED_PATHS = (
     "src/tiangong_audit/integrations/tiangong_api/experts.py",
     "src/tiangong_audit/contracts/__init__.py",
     "src/tiangong_audit/contracts/agent_review.py",
+    "src/tiangong_audit/contracts/execution.py",
     "src/tiangong_audit/contracts/case.py",
     "src/tiangong_audit/contracts/finding.py",
     "src/tiangong_audit/contracts/operation.py",
@@ -123,6 +124,7 @@ REQUIRED_PATHS = (
     "src/tiangong_audit/normalizer/projected.py",
     "src/tiangong_audit/process_pass_flow.py",
     "src/tiangong_audit/rule_engine/engine.py",
+    "src/tiangong_audit/rule_engine/program_checks.py",
     "src/tiangong_audit/rule_engine/guardrails.py",
     "src/tiangong_audit/report/markdown.py",
     "src/tiangong_audit/report/review_request.py",
@@ -1091,12 +1093,14 @@ def agent_findings_template(args: argparse.Namespace) -> int:
     if target.exists() and not args.force:
         print(f"ERROR: {target} already exists; use --force to overwrite.", file=sys.stderr)
         return 1
+    snapshot = target.parent.parent / "snapshots/dataset.raw.json"
     payload = new_agent_findings_template(
         review_id=manifest.review_id,
         dataset_id=manifest.dataset_id,
         dataset_type=manifest.dataset_type,
         dataset_version=manifest.version,
         dataset_snapshot_sha256=_case_snapshot_sha256(manifest) or "",
+        dataset_raw=json.loads(snapshot.read_text(encoding="utf-8")) if snapshot.exists() else None,
     )
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(
@@ -1105,7 +1109,7 @@ def agent_findings_template(args: argparse.Namespace) -> int:
     print(f"Wrote agent findings template: {target}")
     print(
         "Fill every rule review with a pass/fail/cannot_judge/not_applicable verdict "
-        "plus evidence_refs, then run `agent-findings validate`."
+        "plus evidence_refs, fill the two execution ledgers, then run `agent-findings validate`."
     )
     return 0
 
@@ -1145,6 +1149,18 @@ def agent_findings_validate(args: argparse.Namespace) -> int:
         expected_review_id=expected_review_id, expected_dataset_id=expected_dataset_id,
         expected_version=expected_version, expected_snapshot_sha256=expected_snapshot_sha256,
     )
+    if case_root and dataset_type in ("process", "model") and isinstance(payload, dict):
+        from tiangong_audit.contracts.execution import review_execution
+        snapshot = case_root / "snapshots/dataset.raw.json"
+        if snapshot.exists():
+            ledger = review_execution(payload, dataset_type, json.loads(snapshot.read_text(encoding="utf-8")),
+                                      case_root=case_root)
+            for name, layer in ledger.items():
+                errors.extend(f"{name}: {message}" for message in layer["errors"])
+        elif "execution" in payload:
+            errors.append("missing snapshot for rule execution verification")
+        else:
+            print("No snapshot. Only legacy record structure and citations can be checked.")
     if errors:
         for error in errors:
             print(f"ERROR: {error}", file=sys.stderr)

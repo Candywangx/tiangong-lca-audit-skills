@@ -45,6 +45,15 @@
         "type": "string"
       }
     },
+    "execution": {
+      "type": "object",
+      "required": ["tiangong", "ilcd"],
+      "properties": {
+        "tiangong": {"$ref": "#/$defs/layer"},
+        "ilcd": {"$ref": "#/$defs/layer"}
+      },
+      "additionalProperties": false
+    },
     "rule_reviews": {
       "type": "array",
       "items": {
@@ -60,6 +69,38 @@
   },
   "additionalProperties": false,
   "$defs": {
+    "layer": {
+      "type": "object", "required": ["catalog_sha256", "rows"],
+      "properties": {
+        "catalog_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "rows": {"type": "array", "items": {
+          "type": "object",
+          "required": ["code", "rule_id", "mode", "screen", "reason", "evidence_refs", "verdict", "objects"],
+          "properties": {
+            "code": {"type": "string", "pattern": "^[CPMN][0-9]{2}$"},
+            "rule_id": {"type": "string"},
+            "mode": {"enum": ["always", "conditional"]},
+            "screen": {"enum": ["triggered", "not_triggered", "unknown"]},
+            "reason": {"type": "string", "minLength": 1},
+            "evidence_refs": {"$ref": "#/$defs/refs"},
+            "verdict": {"enum": ["", "pass", "fail", "cannot_judge", "not_applicable"]},
+            "objects": {"type": "array", "items": {
+              "type": "object", "required": ["id", "steps", "fact", "judgment", "action", "evidence_refs"],
+              "properties": {
+                "id": {"type": "string", "minLength": 1},
+                "steps": {"type": "array", "minItems": 3, "maxItems": 3,
+                          "items": {"enum": ["pass", "fail", "cannot_judge", "skipped"]}},
+                "fact": {"type": "string", "minLength": 1},
+                "judgment": {"type": "string", "minLength": 1},
+                "action": {"type": "string"},
+                "evidence_refs": {"$ref": "#/$defs/refs"}
+              }, "additionalProperties": false
+            }}
+          }, "additionalProperties": false
+        }}
+      }, "additionalProperties": false
+    },
+    "refs": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
     "rule_review": {
       "type": "object",
       "required": [
