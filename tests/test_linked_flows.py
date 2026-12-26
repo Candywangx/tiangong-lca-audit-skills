@@ -116,14 +116,15 @@ def test_fetched_exact_version_flow_supplies_type_classification_and_unit(tmp_pa
     assert (tmp_path / index["flows"][0]["path"]).exists()
 
 
-def test_missing_platform_flow_version_is_a_submitter_reference_issue(tmp_path):
+def test_exact_lookup_miss_needs_access_check_before_submitter_action(tmp_path):
     _, precheck = _check(tmp_path, FakeDatasetAPI(flow="missing"))
 
     findings = [item for item in precheck["findings"] if item["rule_id"].startswith("process.flow.")]
     assert [item["rule_id"] for item in findings] == ["process.flow.version_identity"]
     assert "平台中未找到" in findings[0]["evidence"]
     assert "改为引用平台中实际存在的流版本" in findings[0]["suggestion"]
-    assert "platform_actionable" not in findings[0]
+    assert "确认引用失效后" in findings[0]["suggestion"]
+    assert findings[0]["platform_actionable"] is False
 
 
 def test_flow_fetch_failure_is_an_auditor_side_gap(tmp_path):
@@ -165,3 +166,12 @@ def test_property_and_unit_group_lookups_are_cached(tmp_path, shared_calls):
 
     assert lookup[(FLOW_ID, "01.00.002")]["status"] == "not_found"
     assert [call[0] for call in api.calls].count("unit_group") == 1
+
+
+def test_embedded_flow_still_needs_platform_publication_check(tmp_path):
+    payload = _process()
+    payload["processDataSet"]["exchanges"]["exchange"][0]["flowDataSet"] = _flow_row()["json"]["flowDataSet"]
+    api = FakeDatasetAPI()
+    resolver = LinkedFlowResolver(api, case_root=tmp_path, root=tmp_path)
+    assert (FLOW_ID, FLOW_VERSION) in resolver.resolve(payload)
+    assert api.calls[0] == ("flow", FLOW_ID, FLOW_VERSION)

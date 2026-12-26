@@ -1,0 +1,45 @@
+{
+  "processDataSet": {
+    "processInformation": {
+      "dataSetInformation": {
+        "common:identifierOfSubDataSet": "demo-line-b",
+        "name": {
+          "baseName": "示例板材",
+          "treatmentStandardsRoutes": "热压成型",
+          "mixAndLocationTypes": "单一过程，在工厂"
+        }
+      },
+      "geography": {
+        "subLocationOfOperationSupplyOrProduction": [
+          {"@subLocation": "样例一厂", "descriptionOfRestrictions": "仅含该厂热压工序。"},
+          {"@subLocation": "样例二厂", "descriptionOfRestrictions": "仅含第二生产线。"}
+        ]
+      },
+      "mathematicalRelations": {
+        "variableParameter": [{
+          "@name": "material_factor",
+          "meanValue": "1.2",
+          "uncertaintyDistributionType": "normal",
+          "relativeStandardDeviation95In": "5"
+        }]
+      }
+    },
+    "administrativeInformation": {
+      "publicationAndOwnership": {"common:registrationNumber": "DEMO-REG-02"}
+    },
+    "exchanges": {
+      "exchange": [
+        {
+          "@dataSetInternalID": "0", "exchangeDirection": "Input",
+          "meanAmount": 1, "resultingAmount": 1.2, "referenceToVariable": "material_factor",
+          "uncertaintyDistributionType": "triangular", "minimumAmount": 0.9, "maximumAmount": 1.5
+        },
+        {
+          "@dataSetInternalID": "1", "exchangeDirection": "Output",
+          "meanAmount": 1, "resultingAmount": 1,
+          "uncertaintyDistributionType": "normal", "relativeStandardDeviation95In": 4
+        }
+      ]
+    }
+  }
+}

@@ -11,6 +11,8 @@ def render_review_request(normalized_path: str, precheck_path: str, result: dict
     semantic_lines = "\n".join(f"- `{rule_id}`" for rule_id in required_rule_ids)
     if not semantic_lines:
         semantic_lines = "- 按 `skill/tiangong-lca-audit/SKILL.md` 和 `rules/*.json` 完成核心语义审核。"
+    field_scope = ("通过预检文件的 `field_review.fields` 逐栏核对内容、原值和适用性。"
+                   if result.get("field_review") else "当前为投影数据，请取得原始版本后再核对完整字段。")
     return f"""# Agent 语义审核任务
 
 - 数据集类型：{result["dataset_type"]}
@@ -22,6 +24,7 @@ def render_review_request(normalized_path: str, precheck_path: str, result: dict
 
 - 标准化数据：`{normalized_path}`
 - 程序预检发现：`{precheck_path}`
+- {field_scope} 离线预检没有查询平台流库，按输入契约补齐关联流复用证据。
 
 ## 执行要求
 

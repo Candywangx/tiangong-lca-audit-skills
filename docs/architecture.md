@@ -53,8 +53,7 @@ Skill 不保存来源材料、开发文档、测试或占位代码。
 - `Finding`：程序预检、source 核验和 Agent 审核共用的发现结构。
 - `AgentRuleReview` / agent-findings：Agent 对必审判断型规则的逐条复核记录
   （`agent-review/agent-findings.json`），pass/fail 必须带证据和 `evidence_refs`；
-  必审规则清单唯一定义在 `contracts/agent_review.py`，预检输出和 semantic-review
-  都从这里读取。
+  必审清单取自 `skill/tiangong-lca-audit/rules/*.json` 的 `agent_review_required`，预检与语义审核通过 `contracts/rule_catalog.py` 读取。
 - `OperationLogEntry`：平台写操作、dry-run 和读回验收的追加日志。
 
 这些契约用于文件落盘、测试和工作流串联。新模块必须优先复用契约，而不是各自定义相似 JSON。

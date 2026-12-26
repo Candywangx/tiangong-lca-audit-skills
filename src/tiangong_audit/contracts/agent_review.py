@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 from typing import Any
 from pathlib import Path
 
 from .evidence_ref import EvidenceReferenceError, resolve_evidence_ref
 from .execution import execution_plan
+from .fields import FLOW_RULE
 from .finding import VALID_SEVERITIES
 from .rule_catalog import RequiredRuleIds, load_rule_catalog, required_rule_ids
 
@@ -14,6 +16,22 @@ VALID_VERDICTS = ("pass", "fail", "cannot_judge", "not_applicable")
 
 # Compatibility export: reads the catalog on every lookup.
 REQUIRED_AGENT_REVIEW_RULE_IDS = RequiredRuleIds()
+
+
+def _reuse_errors(case_root: Path | None, verdict: str) -> list[str]:
+    if case_root is None or verdict not in {"pass", "fail"}:
+        return []
+    from tiangong_audit.workflows.flow_reuse import flow_evidence_gaps
+
+    snapshot = case_root / "snapshots/dataset.raw.json"
+    if not snapshot.is_file():
+        platform = (case_root / "snapshots/review-task.json").is_file()
+        return ["missing platform snapshot"] if platform or verdict == "fail" else []
+    try:
+        raw = json.loads(snapshot.read_text(encoding="utf-8"))
+        return flow_evidence_gaps(case_root, raw, recommended=verdict == "fail")
+    except (ValueError, OSError, TypeError):
+        return ["unreadable current flow evidence"]
 
 
 @dataclass(slots=True)
@@ -190,6 +208,8 @@ def admit_agent_findings(payload: Any, *, dataset_type: str = "", rules_dir: Pat
         if not isinstance(verdict, str) or verdict not in VALID_VERDICTS:
             errors.append(f"{label} ({rule_id}): verdict must be one of {', '.join(VALID_VERDICTS)}; got {verdict!r}")
         else:
+            if rule_id == FLOW_RULE:
+                errors.extend(f"{label}: {message}" for message in _reuse_errors(case_root, verdict))
             if verdict in {"pass", "fail", "not_applicable"}:
                 if not isinstance(item.get("evidence"), str) or not item["evidence"].strip():
                     errors.append(f"{label} ({rule_id}): {verdict} verdict requires evidence")
@@ -201,6 +221,8 @@ def admit_agent_findings(payload: Any, *, dataset_type: str = "", rules_dir: Pat
             if verdict == "not_applicable" and not (isinstance(rule_id, str) and catalog.get(rule_id, {}).get("allow_not_applicable", False)):
                 errors.append(f"{label} ({rule_id}): rule does not allow not_applicable; use cannot_judge when evidence is insufficient")
             if verdict == "fail":
+                if rule_id == FLOW_RULE and item.get("severity") != "advisory":
+                    errors.append(f"{label}: an otherwise equivalent reusable flow is advisory only")
                 if not isinstance(item.get("severity"), str) or item["severity"] not in VALID_SEVERITIES:
                     errors.append(f"{label} ({rule_id}): fail verdict requires severity in {sorted(VALID_SEVERITIES)}")
                 if not isinstance(item.get("suggestion"), str) or not item["suggestion"].strip():
@@ -226,6 +248,11 @@ def admit_agent_findings(payload: Any, *, dataset_type: str = "", rules_dir: Pat
         if not isinstance(item, dict):
             result.additional_finding_errors[index] = [f"{label} must be an object"]
             continue
+        if item.get("rule_id") == FLOW_RULE:
+            if item.get("severity") == "blocking":
+                errors.append(f"{label}: flow reuse alone cannot block a dataset")
+            if item.get("severity") == "advisory":
+                errors.extend(f"{label}: {message}" for message in _reuse_errors(case_root, "fail"))
         if _is_trial(item.get("rule_id")):
             errors.append(f"{label}: ILCD trial belongs only in execution.ilcd")
         if not isinstance(item.get("severity"), str) or item["severity"] not in VALID_SEVERITIES:

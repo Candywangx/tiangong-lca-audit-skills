@@ -10,6 +10,7 @@ import re
 
 from .evidence_ref import EvidenceReferenceError, resolve_evidence_ref
 from .rule_catalog import load_rule_catalog
+from .fields import FIELD_RULE, FLOW_RULE, ROOTS, field_records
 
 
 def _obj(value):
@@ -68,7 +69,8 @@ def _objects(raw: dict) -> dict[str, list[str]]:
             edges.extend(f"edge/{i}/{j}/{k}" for k in range(max(1, len(targets))))
     # Position, not an internal label or UUID. Repeated instances and even
     # malformed/duplicate internal IDs still require independent records.
-    return {"P13": ids, "P17": ids, "P24": ids + ["dataset"] if ids else [],
+    return {"C07": (ids if process else instances) or ["dataset"],
+            "P13": ids, "P17": ids, "P24": ids + ["dataset"] if ids else [],
             "M03": instances + edges, "M04": instances, "M05": instances}
 
 
@@ -77,6 +79,18 @@ def execution_plan(dataset_type: str, raw: dict, *, rules_dir: Path | None = Non
     triggered = _explicit_process_triggers(raw) if dataset_type == "process" else set()
     layers = {}
     catalog = load_rule_catalog(dataset_type, rules_dir=rules_dir)
+    if dataset_type in ROOTS and dataset_type not in {"process", "model"}:
+        applicable = {FIELD_RULE, "common.fields.evidence"}
+        if dataset_type == "flow":
+            applicable.add(FLOW_RULE)
+        catalog = {key: rule for key, rule in catalog.items() if key in applicable}
+    if FIELD_RULE in catalog:
+        if dataset_type not in ROOTS:
+            return {}
+        root = ROOTS[dataset_type][0]
+        raw_body = {root: _obj(raw.get(root))}
+        records = field_records(raw_body, specs=catalog[FIELD_RULE]["field_specs"])
+        objects["C06"] = ["field" + r["path"] for r in records]
     for rule in catalog.values():
         card = rule.get("execution")
         if not card or card["mode"] == "program":

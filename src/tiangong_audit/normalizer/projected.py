@@ -31,6 +31,12 @@ def _items(value: Any) -> list[Any]:
     return value if isinstance(value, list) else [value]
 
 
+def _identifier(*values: Any) -> str:
+    """Internal IDs and their pointers can be the integer zero."""
+    return next((str(v).strip() for v in values if isinstance(v, (str, int))
+                 and not isinstance(v, bool) and str(v).strip()), "")
+
+
 def _first(value: Any) -> Any:
     return value[0] if isinstance(value, list) and value else value
 
@@ -209,13 +215,8 @@ def _flow_property(
     for item in _items(properties):
         if not isinstance(item, dict):
             continue
-        item_id = str(
-            item.get("@dataSetInternalID")
-            or item.get("dataSetInternalID")
-            or item.get("@id")
-            or item.get("id")
-            or ""
-        )
+        item_id = _identifier(item.get("@dataSetInternalID"), item.get("dataSetInternalID"),
+                              item.get("@id"), item.get("id"))
         if reference_property_id and item_id == reference_property_id:
             matches.append(item)
 
@@ -315,18 +316,12 @@ def _normalize_raw_exchange(
         "en": flow_dataset_name["en"] or exchange_description["en"],
         "raw": flow_dataset_name["raw"] or exchange_description["raw"],
     }
-    reference_property_id = str(
+    reference_property_id = _identifier(
         _get_path(flow_information, "quantitativeReference", "referenceToReferenceFlowProperty")
-        or ""
     )
     reference_property, reference_unit, property_binding = _flow_property(flow_dataset, reference_property_id)
-    internal_id = str(
-        row.get("@dataSetInternalID")
-        or row.get("dataSetInternalID")
-        or row.get("internalId")
-        or row.get("id")
-        or ""
-    )
+    internal_id = _identifier(row.get("@dataSetInternalID"), row.get("dataSetInternalID"),
+                              row.get("internalId"), row.get("id"))
     flow_type = str(
         _get_path(flow_dataset, "modellingAndValidation", "LCIMethod", "typeOfDataSet")
         or _get_path(flow_dataset, "modellingAndValidation", "LCIMethodAndAllocation", "typeOfDataSet")
@@ -343,7 +338,7 @@ def _normalize_raw_exchange(
         "mean_amount": _quantity(row, "meanAmount", "resultingAmount"),
         "unit": reference_unit,
         "derivation": str(row.get("dataDerivationTypeStatus") or ""),
-        "is_reference": bool(row.get("referenceToReferenceFlow")) or internal_id == reference_pointer,
+        "is_reference": bool(row.get("referenceToReferenceFlow")) or bool(reference_pointer and internal_id == reference_pointer),
         "flow_type": flow_type,
         "classification": _classifications(data_set_information),
         "flow_uuid": str(
@@ -379,11 +374,10 @@ def _normalize_raw_tidas(
     administrative = process.get("administrativeInformation", {})
     publication = administrative.get("publicationAndOwnership", {})
 
-    reference_pointer = str(
-        data_set_information.get("referenceToReferenceFlow")
-        or _get_path(process_information, "quantitativeReference", "referenceToReferenceFlow")
-        or _get_path(data_set_information, "quantitativeReference", "referenceToReferenceFlow")
-        or ""
+    reference_pointer = _identifier(
+        data_set_information.get("referenceToReferenceFlow"),
+        _get_path(process_information, "quantitativeReference", "referenceToReferenceFlow"),
+        _get_path(data_set_information, "quantitativeReference", "referenceToReferenceFlow"),
     )
     exchanges: list[dict[str, Any]] = []
     for row in _items(_get_path(process, "exchanges", "exchange")):
@@ -440,7 +434,7 @@ def _normalize_raw_tidas(
         "管理信息": {
             "present": bool(administrative),
             "fields": {
-                "数据集版本": str(publication.get("dataSetVersion") or ""),
+                "数据集版本": str(publication.get("common:dataSetVersion") or publication.get("dataSetVersion") or ""),
             },
             "missing_fields": [],
         },
@@ -456,8 +450,8 @@ def _normalize_raw_tidas(
         },
         "dataset_type": "process",
         "identity": {
-            "id": str(data_set_information.get("UUID") or data_set_information.get("@UUID") or ""),
-            "version": str(publication.get("dataSetVersion") or ""),
+            "id": _identifier(data_set_information.get("common:UUID"), data_set_information.get("UUID"), data_set_information.get("@UUID")),
+            "version": str(publication.get("common:dataSetVersion") or publication.get("dataSetVersion") or ""),
             "name": _localized_text(data_set_information.get("name")),
         },
         "sections": sections,

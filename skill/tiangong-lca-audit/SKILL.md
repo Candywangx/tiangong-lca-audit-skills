@@ -11,6 +11,7 @@ description: "审核天工 LCA 过程或模型数据集，检查必填内容、�
 
 1. **识别任务**：判断用户要做数据审核、报告生成、专家推荐、平台操作还是纠偏。专家名册绑定和专业推荐按需读取 `references/expert-selection.md`；平台任务同时按 `references/platform-operations.md` 准备完整审核任务包，并完成该文件规定的**每次推荐必做的工作量核对与披露**，输出人选、依据、包内类型/数量及逐人工作量后交用户确认；该分支不生成数据审核结论，不要求先完成整个审核。
 2. **检查输入**：读取 `references/input-contract.md`，判断数据集类型和信息是否足以审核。
+   - 先核对主任务和关联任务各自的提交人，按用户指定范围排除；不得借关联任务重新审核已排除的提交。
    - **审核前题目查重**：按 `references/audit-policy.md` 的查重关卡搜索平台中同题目的过程或模型数据集，核对不同 UUID 的原始内容；关卡未通过时暂停后续审核。
 3. **读取程序预检**：若输入包含 Runtime 生成的 `precheck.json`，先读取并复核；程序预检不是最终结论。
 4. **执行 source 语义核验**：先确认已取得可读的 PDF/全文/附录/source table；对 PDF、Office、图片或复杂表格材料，直接使用项目内 `skill/document-granular-decompose` 默认 advanced 高保真解析，需独立图片描述时才启用图片增强；按 `references/input-contract.md` 回填页/块标注文本和完整证据包，不得只依赖 `pypdf` 文本作为最终证据。若 `sources/*/manifest.json` 存在 `related_artifact_requirements`，或主文指向 Supplementary Table、appendix、supporting information、source table、附表、附录、补充材料，必须继续获取并纳入核验，并用 `source resolve-related` 记录关闭依据（已取得、不适用或无法取得及受影响字段）；读取 `source-checks/claims.json`、source 摘录或 PDF 页码证据；必须同时看数据集字段和 source 原文上下文，由 Agent 抽出数量、单位口径、基准流、流身份、地点/年份、边界、分配等可核查事实并判断内容是否一致，把字段级结论写入 `source-checks/checks.json`。完整读取过被截断的抽取文本后，必须在 agent-findings 的 `source_documents_read` 中记录该路径。不得用整段字段值的字符串命中或程序规则作为最终 source 结论；source 不可用不得静默视为通过。
@@ -18,7 +19,8 @@ description: "审核天工 LCA 过程或模型数据集，检查必填内容、�
 6. **执行审核**：
    - 过程数据集读取 `references/process-audit.md` 和 `rules/process.json`。
    - 模型数据集读取 `references/model-audit.md` 和 `rules/model.json`；关键关联过程必须复用过程审核。
-   - 两类审核都读取 `references/audit-policy.md` 和 `rules/common.json`。
+   - 两类审核都读取 `references/audit-policy.md` 和 `rules/common.json`。执行 C06 逐栏核查内容，按 C07 对照平台流库和新建依据，复核 C08 的取证缺口及数值线索。取证与记录格式见 `references/input-contract.md`。
+   - 独立流任务直接按 C06、C07、C08 复核。来源、联系人、流属性和单位组等配套对象按适用的字段清单检查。单独输出字段复核范围，不把配套对象当作过程或模型，不据此签发整套数据通过。
    - 按适用目录中各条 `execution` 卡片逐步审核，按 `references/input-contract.md` 的「逐项执行底稿」填写两层记录。先筛查情景和条件，再展开触发项。原有必审列表只覆盖天工常规项，不能代替完整底稿。
 7. **形成发现**：每条发现必须能指回具体字段、source 页码或数据；不能验证的判断标为人工确认或信息缺口。对预检输出 `required_rule_ids` 中的每条必审判断型规则，必须在 `agent-review/agent-findings.json` 逐条写下 pass/fail/cannot_judge/not_applicable 结论（pass/fail 必须带证据和 `evidence_refs`），可先用 `agent-findings template` 生成清单，写完用 `agent-findings validate` 校验；缺失或不完整的复核会使 semantic-review 无法形成"通过"结论。
 8. **聚合结论**：按 `references/audit-policy.md` 的结论规则生成通过、不通过、信息不足或需人工确认。

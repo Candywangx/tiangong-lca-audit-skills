@@ -154,6 +154,18 @@ def render_findings(result: dict[str, Any]) -> str:
         "> 本结果仅包含可程序化执行的保守预检；分类合理性、过程边界和关键流完整性仍需 Agent 或人工审核。",
         "",
     ]
+    review = result.get("field_review")
+    if review:
+        lines.extend([
+            "## 字段内容复核",
+            "",
+            f"展开 {len(review['fields'])} 处，{review['cue_count']} 处有待核线索。请逐栏核实，线索不直接进入平台意见。",
+            "",
+        ])
+        for record in review["fields"]:
+            if record["cues"]:
+                lines.append(f"- **{record['label']}** `{record['path']}`　{'。'.join(record['cues'])}。")
+        lines.append("")
     for severity in ("blocking", "advisory", "manual_review", "input_gap"):
         findings = [item for item in result["findings"] if item["severity"] == severity]
         if not findings:

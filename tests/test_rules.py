@@ -74,11 +74,11 @@ def test_execution_cards_are_complete_unique_and_cross_referenced():
     cards = [rule["execution"] for payload in load_rules() for rule in payload["rules"]]
     expected = {
         f"{prefix}{index:02d}"
-        for prefix, count in (("C", 5), ("P", 33), ("M", 7), ("N", 20))
+        for prefix, count in (("C", 8), ("P", 33), ("M", 7), ("N", 20))
         for index in range(1, count + 1)
     }
     assert Counter(card["code"] for card in cards) == Counter(expected)
-    assert Counter(card["mode"] for card in cards) == {"always": 27, "conditional": 31, "program": 7}
+    assert Counter(card["mode"] for card in cards) == {"always": 29, "conditional": 31, "program": 8}
     for card in cards:
         assert set(card) == fields
         for field in fields - {"steps", "related"}:
@@ -92,8 +92,8 @@ def test_execution_cards_are_complete_unique_and_cross_referenced():
 
 def test_execution_scopes_match_audit_plan():
     for dataset, prefix, modes, trials in (
-        ("process", "P", {"always": 21, "conditional": 30, "program": 6}, 19),
-        ("model", "M", {"always": 8, "conditional": 14, "program": 3}, 13),
+        ("process", "P", {"always": 23, "conditional": 30, "program": 7}, 19),
+        ("model", "M", {"always": 10, "conditional": 14, "program": 4}, 13),
     ):
         rules = load_rule_catalog(dataset).values()
         cards = [rule["execution"] for rule in rules]
@@ -208,10 +208,10 @@ def test_guardrail_catalog_is_structurally_valid():
 def test_model_mandatory_dimensions_include_semantic_connectivity():
     from tiangong_audit.contracts.rule_catalog import required_rule_ids
     assert set(required_rule_ids("model")) == {
-        "common.evidence.boundary",
+        "common.evidence.boundary", "common.fields.content", "common.flow.reuse",
         "model.goal.consistency", "model.structure.connectivity",
         "model.linked_process.role_match", "model.linked_process.audit",
         "model.overall.boundary_method", "model.metadata.goal_scope_quality",
     }
     assert load_rule_catalog("model")["model.structure.connectivity"]["rule_type"] == "judgment"
-    assert len(required_rule_ids("process")) == 19
+    assert len(required_rule_ids("process")) == 21

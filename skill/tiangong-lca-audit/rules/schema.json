@@ -39,6 +39,11 @@
       "properties": {
         "id": {"type": "string", "pattern": "^[a-z]+(\\.[a-z0-9_]+)+$"},
         "execution": {"$ref": "#/$defs/execution"},
+        "field_specs": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "#/$defs/fieldSpec"}
+        },
         "agent_review_required": {"type": "boolean"},
         "allow_not_applicable": {"type": "boolean"},
         "dimension": {"type": "string", "minLength": 1},
@@ -87,6 +92,22 @@
     },
     "code": {"type": "string", "pattern": "^[CPMN][0-9]{2}$"},
     "text": {"type": "string", "pattern": "\\S"},
+    "fieldSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["applies_to", "path", "label", "requirement", "shape", "meaning"],
+      "properties": {
+        "applies_to": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {"enum": ["process", "model", "flow", "source", "contact", "flowproperty", "unitgroup"]}
+        },
+        "path": {"$ref": "#/$defs/text"},
+        "label": {"$ref": "#/$defs/text"},
+        "requirement": {"enum": ["required", "form", "system", "conditional", "optional"]},
+        "shape": {"enum": ["base", "route", "mix", "quantitative", "text", "classification", "ref", "id", "pointer", "year", "annual", "direction", "number", "flow_type", "cas", "timestamp", "version", "uri", "boolean", "allocation"]},
+        "meaning": {"$ref": "#/$defs/text"}
+      }
+    },
     "execution": {
       "type": "object",
       "required": [

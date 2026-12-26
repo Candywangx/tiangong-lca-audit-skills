@@ -66,17 +66,6 @@ def _combined_section_text(dataset: dict[str, Any], *sections: str) -> str:
     )
 
 
-def _combined_language_text(dataset: dict[str, Any], language: str) -> str:
-    parts: list[str] = []
-    for section in dataset["sections"].values():
-        for value in section["fields"].values():
-            if isinstance(value, dict) and value.get(language):
-                parts.append(_flatten_text(value.get(language)))
-    for exchange in [*dataset["exchanges"]["inputs"], *dataset["exchanges"]["outputs"]]:
-        parts.append(str(exchange["name"].get(language) or ""))
-    return "\n".join(parts)
-
-
 def _all_exchanges(dataset: dict[str, Any]) -> list[dict[str, Any]]:
     return [*dataset["exchanges"]["inputs"], *dataset["exchanges"]["outputs"]]
 
@@ -265,16 +254,18 @@ def _check_flow_version_identity(dataset: dict[str, Any]) -> list[dict[str, str]
         lookup = exchange.get("flow_lookup") or {}
         lookup_status = str(lookup.get("status") or "")
         if lookup_status == "not_found":
-            findings.append(
+            uid = binding.get("reference_uuid") or flow_uuid or "缺失"
+            version = binding.get("reference_version") or exchange.get("flow_version") or "缺失"
+            findings.append(_auditor_side(
                 _finding(
-                    "process.flow.version_identity",
-                    "input_gap",
+                    "process.flow.version_identity", "input_gap",
                     f"输入/输出 / {_exchange_label(exchange)}",
-                    f"平台中未找到该交换引用的流数据集：UUID/版本 {binding.get('reference_uuid') or flow_uuid or '缺失'} / {binding.get('reference_version') or exchange.get('flow_version') or '缺失'}。",
-                    "引用的流版本在平台中不存在，无法核对流类型、分类、参考属性和单位。",
-                    "核对该交换引用的流 UUID 和版本，改为引用平台中实际存在的流版本。",
-                )
-            )
+                    f"当前读取范围内，平台中未找到该交换引用的流数据集 {uid} / {version}。",
+                    "现有证据不足以区分版本失效和权限限制，流属性与参考单位仍待核实。",
+                    "",
+                ),
+                "审核方复查权限和同版本历史证据，确认引用失效后再请提交者改为引用平台中实际存在的流版本，并核对单位。",
+            ))
             continue
         if lookup_status == "fetch_failed":
             findings.append(

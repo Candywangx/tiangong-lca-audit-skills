@@ -476,3 +476,67 @@ def test_feeding_in_english_tech_text_does_not_trigger_aquaculture_guardrail():
     result = run_deterministic_checks(dataset, guardrails=GUARDRAILS)
 
     assert "process.inventory.key_flow_completeness" not in rule_ids(result)
+
+
+def _material_case(zh, en):
+    return synthetic_process_dataset(
+        general_zh=zh, general_en=en, cutoff_zh="覆盖全部主要投入。", cutoff_en="Major inputs included."
+    )
+
+
+def test_industrial_feed_and_livestock_feed_have_different_scope():
+    rule = "process.inventory.key_flow_completeness"
+    industrial = _material_case("进料和净化。", "Feed water and gas co-feeds enter the process.")
+    farm = _material_case("试验使用生长日粮。", "The fish receive feed twice daily.")
+    assert rule not in rule_ids(run_deterministic_checks(industrial, guardrails=GUARDRAILS))
+    assert rule in rule_ids(run_deterministic_checks(farm, guardrails=GUARDRAILS))
+
+
+def test_wire_rod_and_different_processing_stages_do_not_trigger_a_translation_block():
+    rule = "common.language.semantic_consistency"
+    dataset = _material_case("铜杆加工。", "Processing of copper wire rod.")
+    dataset["exchanges"]["inputs"][0]["name"] = {"zh": "铜线", "en": "Copper wire"}
+    assert rule not in rule_ids(run_deterministic_checks(dataset, guardrails=GUARDRAILS))
+    for term in ("铜线杆", "铜盘条"):
+        dataset["sections"]["过程信息"]["fields"]["数据集一般性说明"]["zh"] = term
+        assert rule not in rule_ids(run_deterministic_checks(dataset, guardrails=GUARDRAILS))
+    dataset["sections"]["过程信息"]["fields"]["数据集一般性说明"] = {
+        "zh": "由铜杆拉制成铜线。", "en": "Copper wire is drawn from copper rod."
+    }
+    assert rule not in rule_ids(run_deterministic_checks(dataset, guardrails=GUARDRAILS))
+    dataset["exchanges"]["inputs"][0]["name"]["en"] = "Copper wire rod"
+    findings = run_deterministic_checks(dataset, guardrails=GUARDRAILS)["findings"]
+    assert any(f["rule_id"] == rule and "#1" in f["location"] for f in findings)
+
+
+def test_oxygen_from_air_and_purchased_oxygen_in_same_process():
+    from copy import deepcopy
+
+    dataset = _material_case("投加外购氧气。", "Use purchased oxygen.")
+    industrial = dataset["exchanges"]["inputs"][1]
+    ambient = deepcopy(industrial)
+    ambient.update(internal_id="8", flow_type="Elementary flow",
+                   name={"zh": "氧气", "en": "Oxygen"},
+                   raw={"generalComment": "炉内燃烧化学计量助燃氧气。"})
+    dataset["exchanges"]["inputs"].append(ambient)
+
+    def issues():
+        return [r for r in run_deterministic_checks(dataset, guardrails=GUARDRAILS)["findings"]
+                if r["rule_id"] == "process.flow.purchased_elementary_input_role"]
+
+    assert not issues()
+    ambient["raw"] = {}
+    assert [r["severity"] for r in issues()] == ["manual_review"]
+    industrial.update(flow_type="Elementary flow", raw={"generalComment": "外购工业氧气。"})
+    ambient["raw"] = {"generalComment": "大气氧气，不代表外购氧气。"}
+    assert [r["severity"] for r in issues()] == ["blocking"]
+    assert "#2" in issues()[0]["location"]
+
+
+def test_purchase_of_other_input_does_not_confirm_purchase_of_oxygen():
+    dataset = _material_case("外购燃料燃烧时消耗氧气。", "Purchased fuel requires oxygen.")
+    dataset["exchanges"]["inputs"][1]["flow_type"] = "Elementary flow"
+    issues = run_deterministic_checks(dataset, guardrails=GUARDRAILS)["findings"]
+    assert [r["severity"] for r in issues if r["rule_id"] == "process.flow.purchased_elementary_input_role"] == [
+        "manual_review"
+    ]

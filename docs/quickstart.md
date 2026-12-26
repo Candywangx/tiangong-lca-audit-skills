@@ -49,10 +49,27 @@ uv run python -m tiangong_audit.cli intake-review \
 ```text
 snapshots/dataset.raw.json        被审数据原文
 precheck/precheck.md              程序确定性预检（不是最终结论）
+precheck/fields.json               按原始字段位置展开的内容核查线索
+precheck/flow-reuse.json           新流检索、可见版本与属性对照
+agent-review/flow-decisions.template.json   新建理由与候选复核底稿
 sources/source-*/extracted.md     source 文献正式抽取文本
 sources/source-*/parsing/         完整解析证据包与溯源记录
 source-checks/claims.json         待核验字段清单
 agent-review/agent-findings.template.json   必审规则待复核清单
+```
+
+独立流及其他配套对象也可以用 `intake-review` 取证，仅生成适用字段及流审核材料。首次遇到待查流时会分页读取开放与商业目录的名称索引。批量调用可共享本批次的 `FlowLibrary`。同义词补查与复核稿格式见[输入契约](../skill/tiangong-lca-audit/references/input-contract.md#字段和流的证据)。
+
+只想离线查看字段覆盖时可执行下列命令。输入应为一个原始 TIDAS 对象或平台行。可以重复添加 `--classification-term`，按产品、工艺和上位词补查 CFIA 分类。离线命令不查询平台流库，也不提供完整审核结论。
+
+```bash
+uv run python -m tiangong_audit.cli check-fields --input "cases/active/<review_id>/snapshots/dataset.raw.json" --output cases/fields.json
+```
+
+`check-rules` 和 `audit` 读取原始过程时也会在预检 JSON 中提供 `field_review`。平台取证并填写逐流决定后，可独立验证快照、版本和复核范围。此命令不联网，也不判定专业可替换性。
+
+```bash
+uv run python -m tiangong_audit.cli check-flow-decisions --case-root "cases/active/<review_id>"
 ```
 
 ## 3. 完成两项语义判断（核心步骤）

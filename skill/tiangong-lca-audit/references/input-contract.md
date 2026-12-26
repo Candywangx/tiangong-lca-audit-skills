@@ -28,6 +28,14 @@
 4. `verdict` 按确证偏差、无法判断、通过的顺序汇总，部分对象未核清仍需单列。整条不适用仅限目录允许且三步均有跳过依据的条目。天工层每个已触发或待核项均在 `rule_reviews` 加入对应英文规则 ID 和相同判定，保留严重度和建议。ILCD 只在独立底稿中给出试评。
 5. 验证时重新从原始快照生成对象集合并逐项对照，不以总数代替标识。程序可验证记录与引用位置，语义支持及例外由审核人判断。看到遗漏应补审。查重与平台授权仍分别执行。
 
+### 字段和流的证据
+
+按 C06 逐栏核对 `precheck/fields.json` 的原值与位置（缺项引用最近父节点），覆盖每笔交换和实例。投影仅核可见值，配套对象只核适用栏。
+
+`precheck/flow-reuse.json` 留存检索与版本对照。P20 依 `exchange_conversion_checks` 核对温压和属性。`energy_total` 用结果量乘同基准热值，按末位精度比较 MJ。`reference_advice_checks` 提醒核实使用建议的版本、属性和单位组。差异仅作线索。
+
+C07 逐处说明用途和互换条件，含关联过程。用 `intake-review --flow-term <流UUID> <版本> <补充词>` 补查别名、上位词、CAS 或已有流 UUID。在 `agent-review/` 将 `flow-decisions.template.json` 另存为 `flow-decisions.json`，保留摘要及身份。逐流填写 `basis`（新建理由、差异与取舍）、`fields` 各栏判断及 `evidence_refs`。引用 `precheck/flow-reuse.json#/flows/序号`（从 0 开始）或其 search 节点及候选快照。`recommend_reuse` 须在 `selected` 填候选 `id` 与 `version`。命中但异类、受限等有据保留用 `retain_new`，零命中用 `no_match`，两者 `selected` 为 null。未核清待核，证据变化后复核。用 `check-flow-decisions --case-root <案件目录>` 核对完整性。
+
 ## 3. 过程审核最低输入
 
 完整审核至少需要：
@@ -51,7 +59,7 @@
 
 缺少这些关联证据时，程序预检可以继续，但完整审核结论必须受到限制；不得因为页面主表未显示底层流属性而默认流、单位或类型正确。
 
-`intake-review` 对未内嵌流数据集的交换按精确 UUID/版本补取流、参考流属性和单位组，快照存于 `snapshots/flows/`，索引为 `snapshots/linked-flows.json`。补取结果分三类：`fetched`（已取得，单位链完整度见 `unit_status`）、`not_found`（平台不存在该版本，属于交换引用需核对）、`fetch_failed`（审核侧取证失败，不得要求提交者修改，也不能视为已核验）。补取只用于标准化，`dataset.raw.json` 保持平台原样。
+`intake-review` 对未内嵌流数据集的交换按精确 UUID/版本补取流、参考流属性和单位组，快照存于 `snapshots/flows/`，索引为 `snapshots/linked-flows.json`。补取结果分三类：`fetched`（已取得，单位链完整度见 `unit_status`）、`not_found`（当前查询未命中，先核实权限和版本历史）、`fetch_failed`（审核侧取证失败，不得要求提交者修改，也不能视为已核验）。补取只用于标准化，`dataset.raw.json` 保持平台原样。
 
 ## 4. 模型审核最低输入
 

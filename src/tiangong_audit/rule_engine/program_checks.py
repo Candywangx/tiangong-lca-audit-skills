@@ -9,6 +9,7 @@ from typing import Any
 
 from tiangong_audit.contracts.evidence_ref import resolve_evidence_ref
 from tiangong_audit.normalizer.projected import _flow_binding
+from tiangong_audit.contracts.fields import field_review
 
 
 def _record(status: str, evidence: str, action: str = "") -> dict[str, str]:
@@ -321,7 +322,15 @@ def program_checks(dataset_type: str, raw: dict, precheck: dict, case_root: Path
     raw = _obj(raw)
     name = {"process": "processDataSet", "model": "lifeCycleModelDataSet"}.get(dataset_type, "")
     body = _obj(raw.get(name))
+    from tiangong_audit.workflows.flow_reuse import flow_evidence_gaps
+
+    fields = field_review({name: body})
+    gaps = flow_evidence_gaps(case_root, raw)
     records = {
+        "C08": _record("gap" if gaps else "checked",
+                       f"逐栏展开 {len(fields['fields'])} 处，{fields['cue_count']} 处需对照字段用途复核。"
+                       + "、".join(gaps),
+                       "审核方补齐检索证据和逐流判断，不要求提交者修复取证失败。" if gaps else ""),
         "C02": _empty_check(raw, body, dataset_type, findings),
         "C05": _scope(case_root, dataset_type, core_complete, findings),
     }

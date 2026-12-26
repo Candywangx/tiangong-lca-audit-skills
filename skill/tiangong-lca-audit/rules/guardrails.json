@@ -11,7 +11,7 @@
       "groups": [
         {
           "label": "饲料",
-          "context_pattern": "投喂|饲料|\\bfeeds?\\b(?!ing)",
+          "context_pattern": "投喂|饲料|\\A(?=[\\s\\S]*(?:养殖|饲养|畜牧|水产|\\b(?:fish|aquaculture|livestock|poultry|shrimp|abalone|animal|cattle|pig|broiler|fodder|hatchery)\\b))[\\s\\S]*\\bfeeds?\\b",
           "inventory_pattern": "饲料|\\bfeeds?\\b"
         },
         {
@@ -44,15 +44,15 @@
       "origin_case": "recycled-copper-rod-2026",
       "pairs": [
         {
-          "zh_pattern": "铜杆",
-          "en_pattern": "copper\\s+wire",
+          "zh_pattern": "铜(?:线)?杆|铜盘条",
+          "en_pattern": "\\bcopper\\s+wires?\\b(?![\\s-]+rods?\\b)",
           "zh_label": "铜杆",
           "en_label": "copper wire",
           "suggestion": "将英文产品形态统一为 recycled copper rod 或与实际产品一致的表述。"
         },
         {
-          "zh_pattern": "铜线",
-          "en_pattern": "copper\\s+rod",
+          "zh_pattern": "铜线(?!杆)",
+          "en_pattern": "\\bcopper\\s+(?:wire[\\s-]+)?rods?\\b",
           "zh_label": "铜线",
           "en_label": "copper rod",
           "suggestion": "将中英文产品形态统一为实际产品。"
@@ -64,6 +64,7 @@
       "type": "purchased_elementary_input_role",
       "rule_id": "process.flow.purchased_elementary_input_role",
       "origin_case": "abalone-farming-2026",
+      "environmental_exchange_pattern": "大气氧|空气(?:中|中的)?氧气|来自(?:环境|大气|空气|水体)|(?:ambient|atmospheric)\\s+oxygen|oxygen\\s+(?:in|from)\\s+(?:the\\s+)?air|(?:燃烧.{0,14}化学计量|化学计量.{0,14}燃烧).{0,8}助燃氧",
       "material_patterns": [
         "氧气|oxygen",
         "碳酸钙|calcium\\s+carbonate",

@@ -86,7 +86,7 @@ def test_program_results_keep_every_exchange_even_when_flow_is_reused(tmp_path):
         "flows": [{"flow_uuid": "f", "flow_version": "01", "status": "fetched", "path": path}],
     })
     result = program_checks("process", raw, {}, tmp_path, [], core_complete=True)
-    assert set(result) == {"C02", "C05", "P01", "P19", "P22", "P33"}
+    assert set(result) == {"C02", "C05", "C08", "P01", "P19", "P22", "P33"}
     assert all(row["status"] == "checked" and not row["action"] for row in result.values())
     assert "/optional(null)" in result["C02"]["evidence"]
     assert "/empty(空)" in result["C02"]["evidence"]
@@ -150,7 +150,7 @@ def test_model_uses_instances_not_unique_process_ids_and_keeps_version_gaps(tmp_
     }}}
     snapshot(tmp_path, "model", raw)
     gap = program_checks("model", raw, {}, tmp_path, [], core_complete=False)
-    assert set(gap) == {"C02", "C05", "M01"}
+    assert set(gap) == {"C02", "C05", "C08", "M01"}
     assert gap["M01"]["status"] == "gap"
     assert "2 个实例、1 条连接" in gap["M01"]["evidence"]
     assert "实例 a" in gap["M01"]["evidence"] and "实例 b" in gap["M01"]["evidence"]

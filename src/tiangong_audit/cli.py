@@ -12,6 +12,7 @@ from uuid import uuid4
 from tiangong_audit.case_store import CaseStore, CaseStoreError
 from tiangong_audit.expert_commands import register_expert_commands
 from tiangong_audit.contracts import OperationLogEntry
+from tiangong_audit.contracts.fields import field_review
 from tiangong_audit.contracts.agent_review import (
     new_agent_findings_template,
     validate_agent_findings,
@@ -541,13 +542,49 @@ def normalize_input(args: argparse.Namespace) -> int:
     return 0
 
 
+def check_fields(args: argparse.Namespace) -> int:
+    """Inspect raw field contents offline without claiming semantic completion."""
+    try:
+        review = field_review(_read_json(args.input), classification_terms=args.classification_term)
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        print(f"ERROR: Unable to review fields: {error}", file=sys.stderr)
+        return 1
+    _write_output(args.output, json.dumps(review, ensure_ascii=False, indent=2) + "\n")
+    return 0
+
+
+def check_flow_decisions(args: argparse.Namespace) -> int:
+    """Check the local evidence, without signing off on compatibility."""
+    from tiangong_audit.contracts.fields import unpack
+    from tiangong_audit.workflows.flow_reuse import flow_evidence_gaps
+
+    folder = Path(args.case_root)
+    try:
+        raw = json.loads((folder / "snapshots/dataset.raw.json").read_text(encoding="utf-8"))
+        if unpack(raw)[0] not in {"flow", "process", "model"}:
+            raise ValueError("Expected a flow, process or model")
+        if not (folder / "snapshots/linked-flows.json").exists():
+            raise ValueError("Missing linked flow index")
+        gaps = flow_evidence_gaps(folder, raw)
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        print(f"ERROR: Unable to verify flow evidence: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps({"status": "gap" if gaps else "evidence_checked", "gaps": gaps},
+                     ensure_ascii=False, indent=2))
+    return int(bool(gaps))
+
+
+def _offline_precheck(payload: dict) -> tuple[dict, dict]:
+    normalized = normalize_dataset(payload)
+    result = run_deterministic_checks(normalized, guardrails=load_skill_guardrails(ROOT))
+    if isinstance(payload.get("processDataSet"), dict):
+        result["field_review"] = field_review(payload)
+    return normalized, result
+
+
 def check_rules(args: argparse.Namespace) -> int:
     try:
-        normalized = normalize_dataset(_read_json(args.input))
-        result = run_deterministic_checks(
-            normalized,
-            guardrails=load_skill_guardrails(ROOT),
-        )
+        _, result = _offline_precheck(_read_json(args.input))
     except (OSError, json.JSONDecodeError, GuardrailError, ValueError) as error:
         raise SystemExit(f"Unable to check rules: {error}") from error
 
@@ -736,11 +773,7 @@ def model_pass_flow(args: argparse.Namespace) -> int:
 
 def audit_bundle(args: argparse.Namespace) -> int:
     try:
-        normalized = normalize_dataset(_read_json(args.input))
-        result = run_deterministic_checks(
-            normalized,
-            guardrails=load_skill_guardrails(ROOT),
-        )
+        normalized, result = _offline_precheck(_read_json(args.input))
     except (OSError, json.JSONDecodeError, GuardrailError, ValueError) as error:
         raise SystemExit(f"Unable to prepare audit: {error}") from error
 
@@ -1055,8 +1088,12 @@ def save_result_draft(args: argparse.Namespace) -> int:
 def review_intake(args: argparse.Namespace) -> int:
     """Fetch one review task, dataset, source evidence, and claims into cases/."""
     try:
+        flow_terms = {}
+        for flow_id, version, term in getattr(args, "flow_term", None) or []:
+            flow_terms.setdefault((flow_id, version), []).append(term)
         summary = intake_review(
             args.review_id,
+            flow_terms=flow_terms,
             root=ROOT,
             account_role=args.account_role,
             batch_id=args.batch_id or _default_batch_id(args.account_role),
@@ -1640,10 +1677,25 @@ def build_parser() -> argparse.ArgumentParser:
     normalize_parser.add_argument("--output", help="Output JSON path; defaults to stdout")
     normalize_parser.set_defaults(func=normalize_input)
 
+    fields_parser = subparsers.add_parser(
+        "check-fields", help="List per-field evidence and review cues from a raw TIDAS dataset"
+    )
+    fields_parser.add_argument("--input", required=True, help="Raw dataset JSON or - for stdin")
+    fields_parser.add_argument("--classification-term", action="append", metavar="TERM",
+                               help="Also look up this product, process or broader term in CFIA (repeatable)")
+    fields_parser.add_argument("--output", help="Output JSON path; defaults to stdout")
+    fields_parser.set_defaults(func=check_fields)
+
+    flow_parser = subparsers.add_parser(
+        "check-flow-decisions", help="Verify case-local flow search evidence and decision coverage"
+    )
+    flow_parser.add_argument("--case-root", required=True, help="Case directory containing snapshots/")
+    flow_parser.set_defaults(func=check_flow_decisions)
+
     rules_parser = subparsers.add_parser(
         "check-rules", help="Run conservative deterministic checks on a process dataset"
     )
-    rules_parser.add_argument("--input", required=True, help="Projected or normalized JSON path")
+    rules_parser.add_argument("--input", required=True, help="Raw, projected or normalized process JSON")
     rules_parser.add_argument("--output", help="Output path; defaults to stdout")
     rules_parser.add_argument("--format", choices=("json", "markdown"), default="json")
     rules_parser.add_argument("--fail-on-blocking", action="store_true")
@@ -1921,6 +1973,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fetch one review task, dataset, source docs, and generated claims into cases/",
     )
     intake_parser.add_argument("--review-id", required=True)
+    intake_parser.add_argument("--flow-term", action="append", nargs=3, metavar=("UUID", "VERSION", "TERM"),
+                               help="Extra search term for one flow version. Repeat for additional aliases.")
     intake_parser.add_argument(
         "--account-role",
         choices=ACCOUNT_ROLE_CHOICES,

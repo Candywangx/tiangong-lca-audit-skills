@@ -8,6 +8,7 @@ from typing import Any
 
 from tiangong_audit.case_store import CaseStore, CaseStoreError
 from tiangong_audit.contracts.agent_review import new_agent_findings_template
+from tiangong_audit.contracts.fields import ROOTS, field_review, unpack
 from tiangong_audit.integrations import tiangong_api
 from tiangong_audit.normalizer import normalize_dataset
 from tiangong_audit.report.markdown import render_findings
@@ -15,6 +16,7 @@ from tiangong_audit.rule_engine import load_skill_guardrails, run_deterministic_
 from tiangong_audit.sources import generate_source_claims
 
 from .linked_flows import LINKED_FLOWS_RELATIVE_PATH, LinkedFlowResolver
+from .flow_reuse import DECISIONS_PATH, FLOW_REVIEW_PATH, FlowLibrary, write_flow_reviews
 from .model_review import dataset_snapshot_sha256
 from .source import fetch_sources
 from .title_duplicate import (
@@ -34,6 +36,8 @@ def intake_review(
     batch_id: str | None = None,
     case_store: CaseStore | None = None,
     client: Any | None = None,
+    flow_library: FlowLibrary | None = None,
+    flow_terms: dict[tuple[str, str], list[str]] | None = None,
 ) -> dict[str, Any]:
     """Fetch a platform review task and build the local evidence case."""
 
@@ -53,7 +57,41 @@ def intake_review(
 
     task_json = task.get("json") if isinstance(task.get("json"), dict) else {}
     task_data = task_json.get("data") if isinstance(task_json.get("data"), dict) else {}
-    target_table = task_data.get("table")
+    target_table = task_data.get("table") or task.get("target_table")
+    if target_table in {"flows", "sources", "contacts", "flowproperties", "unitgroups"}:
+        row = dataset_api.get_supporting_dataset(target_table, dataset_id, version)
+        kind, body = unpack(row)
+        if kind + "s" != target_table and not (kind == "flowproperty" and target_table == "flowproperties"):
+            raise ValueError("Review target does not match the returned supporting dataset")
+        payload = {ROOTS[kind][0]: body}
+        manifest = _get_or_create_case(
+            store, review_id=review_id, batch_id=batch_id or _default_batch_id(account_role),
+            dataset_id=dataset_id, version=version, dataset_type=kind, name_zh="", name_en="",
+        )
+        folder = root / "cases" / manifest.case_dir
+        _archive_stale_review_artifacts(folder, manifest, root=root, new_version=version,
+                                        new_snapshot_sha256=dataset_snapshot_sha256(payload))
+        for filename, item in (("review-task", task), ("dataset-row", row), ("dataset.raw", payload)):
+            _write_json(folder / "snapshots" / f"{filename}.json", item)
+        fields = field_review(payload)
+        _write_json(folder / "precheck/fields.json", fields)
+        manifest.artifacts.update(dataset_raw="snapshots/dataset.raw.json", fields="precheck/fields.json")
+        flow_summary = None
+        if kind == "flow":
+            resolver = LinkedFlowResolver(dataset_api, case_root=folder, root=root)
+            resolver.lookup[(dataset_id, version)] = resolver.attach(row, dataset_id, version)
+            resolver.write_index()
+            flow_summary = write_flow_reviews(resolver, payload, library=flow_library, extra_terms=flow_terms)
+            manifest.artifacts.update(flow_reuse=FLOW_REVIEW_PATH, linked_flows=LINKED_FLOWS_RELATIVE_PATH)
+        manifest.dataset_type, manifest.dataset_id, manifest.version = kind, dataset_id, version
+        manifest.status = "field_precheck_completed"
+        manifest.set_step("fetched", True)
+        manifest.set_step("prechecked", True)
+        store.write_case(manifest)
+        return {"review_id": review_id, "case_dir": manifest.case_dir, "status": manifest.status,
+                "dataset_id": dataset_id, "version": version, "dataset_type": kind,
+                "field_count": len(fields["fields"]), "flow_review": flow_summary,
+                "artifacts": dict(manifest.artifacts)}
     if target_table == "processes":
         dataset_result = {"dataset_type": "process", "data": dataset_api.get_process(dataset_id, version)}
     elif target_table == "lifecyclemodels":
@@ -136,6 +174,9 @@ def intake_review(
     require_title_duplicate_clearance(case_root, dataset_id, version, dataset_type)
     manifest.status = "intake_fetched"
 
+    fields = field_review(dataset_payload)
+    _write_json(case_root / "precheck/fields.json", fields)
+    manifest.artifacts["fields"] = _case_path_label(case_root / "precheck/fields.json", root)
     guardrails = load_skill_guardrails(root)
     precheck_summary: dict[str, Any] | None = None
     model_evidence_summary: dict[str, Any] | None = None
@@ -176,6 +217,8 @@ def intake_review(
             root,
         )
     linked_flow_summary = flow_resolver.write_index()
+    flow_summary = write_flow_reviews(flow_resolver, dataset_payload, library=flow_library, extra_terms=flow_terms)
+    manifest.artifacts["flow_reuse"] = _case_path_label(case_root / FLOW_REVIEW_PATH, root)
     manifest.artifacts["linked_flows"] = _case_path_label(case_root / LINKED_FLOWS_RELATIVE_PATH, root)
 
     agent_review_dir = case_root / "agent-review"
@@ -225,6 +268,8 @@ def intake_review(
         "precheck_summary": precheck_summary,
         "model_evidence_summary": model_evidence_summary,
         "linked_flow_summary": linked_flow_summary,
+        "field_count": len(fields["fields"]),
+        "flow_review": flow_summary,
         "dataset_snapshot_sha256": snapshot_sha256,
         "archived_stale_review": archived,
         "artifacts": dict(manifest.artifacts),
@@ -235,6 +280,7 @@ def intake_review(
 # dataset content they were made against. When a re-intake brings different
 # content, they move to history/ (kept for traceability) and must be redone.
 STALE_REVIEW_PATHS = (
+    DECISIONS_PATH,
     "agent-review/agent-findings.json",
     "agent-review/platform-opinions.json",
     "source-checks/checks.json",
@@ -402,6 +448,7 @@ def _materialize_model_linked_processes(
         fetched.append({"process_id": process_id, "version": version, "path": _case_path_label(target, root)})
         try:
             linked_payload = _dataset_payload(row)
+            _write_json(linked_precheck_dir / (target.stem + ".fields.json"), field_review(linked_payload))
             linked_flows = flow_resolver.resolve(linked_payload) if flow_resolver else None
             normalized = normalize_dataset(linked_payload, linked_flows=linked_flows)
             if normalized.get("dataset_type") == "process":
@@ -451,6 +498,7 @@ def _dict_to_model_process_ref(value: dict[str, Any], location: str) -> dict[str
     uri = str(value.get("@uri") or value.get("uri") or "")
     looks_like_process = (
         "process data set" in ref_type
+        or location.endswith(".referenceToProcess")
         or "../processes/" in uri
         or "/processes/" in uri
         or "datasetdetail/process.xhtml" in uri
