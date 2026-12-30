@@ -169,6 +169,73 @@ def test_skill_documents_dynamic_results_and_precise_wording_boundaries():
     assert "无判定标准的程度词" in output_contract
 
 
+def test_model_opinions_distinguish_edit_locations_from_generated_results():
+    contract = (SKILL / "references/output-contract.md").read_text(encoding="utf-8")
+    guidance = contract.split("### 模型意见的定位", 1)[1].split("\n### ", 1)[0]
+    for label in ("模型本身", "图中参考过程", "生成的结果过程", "原过程名",
+                  "输入或输出", "流名称", "重新选流", "流属性", "单件量", "调用次数"):
+        assert label in guidance
+    assert "修改位置和复核位置" in guidance
+    assert "不同对象需要分别修改时分条写" in guidance
+
+
+def test_model_audit_traces_original_and_generated_process_names_separately():
+    method = (SKILL / "references/model-audit.md").read_text(encoding="utf-8")
+    linked = method.split("## 3. 关联过程", 1)[1].split("## 4.", 1)[0]
+    for check in (
+        "按实例追溯原过程", "P02", "C06", "基准交换", "基础名称", "处理、标准、路线",
+        "模型与参考过程同名时分别检查", "未建模的制造步骤", "分配过程和结果过程",
+        "流短描述", "重新生成后要复核", "生成来源不明",
+    ):
+        assert check in linked
+
+
+def test_model_rename_guidance_distinguishes_product_from_facility_and_service():
+    contract = (SKILL / "references/output-contract.md").read_text(encoding="utf-8")
+    guidance = contract.split("### 模型意见的定位", 1)[1].split("\n### ", 1)[0]
+    rename = next(line for line in guidance.splitlines() if "**模型改名**" in line)
+    assert rename.index("M02") < rename.index("基准交换") < rename.index("C06")
+    assert "基础名称和技术路线" in rename
+    assert "“饮用水”和“膜过滤”" in rename and "避免用“净水厂供水”" in rename
+    assert "污水处理服务时保留服务名" in rename
+    assert "无需逐字照抄流名" in rename and "基准不明时先核实" in rename
+
+
+def test_output_contract_checks_feasibility_of_quantity_and_flow_edits():
+    contract = (SKILL / "references/output-contract.md").read_text(encoding="utf-8")
+    guidance = contract.split("### 模型意见的定位", 1)[1].split("### 本地改写稿", 1)[0]
+    for phrase in (
+        "初装与更换", "是否已在其他过程计入", "参考流属性", "单位组的参考单位",
+        "录入界面", "附加属性不等于可填单位", "参考量能否保留",
+        "来源中的技术描述不能当作平台流名", "换算公式", "替代依据及影响",
+        "不因未检出就要求新建",
+    ):
+        assert phrase in guidance
+
+
+def test_opinions_locate_substitutes_without_requiring_edits_to_shared_flows():
+    contract = (SKILL / "references/output-contract.md").read_text(encoding="utf-8")
+    writing = contract.split("### 面向提交者的写法", 1)[1].split("### 本地改写稿", 1)[0]
+    for check in (
+        "打开位置、完整过程名", "输入或输出特征", "可考虑换成", "（UUIDa1b2c3）",
+        "详细推算留在证据型报告", "完整 UUID 和目标版本",
+        "同一 UUID 有不同版本", "未核到可用流时不编造编号", "流的创建归属",
+        "单独退回或解锁条件", "引用他人已有流或归属不明", "物料平衡", "避免重复计入或强行补差",
+    ):
+        assert check in writing
+
+
+def test_opinions_distinguish_documented_scope_service_inputs_and_estimates():
+    contract = (SKILL / "references/output-contract.md").read_text(encoding="utf-8")
+    guidance = contract.split("### 面向提交者的写法", 1)[1].split("### 本地改写稿", 1)[0]
+    for phrase in (
+        "说明中明确纳入了什么", "清单中实际列了什么", "设备实物还是使用服务",
+        "清单已列服务需求与模型已连接供应过程", "避免重复添加服务",
+        "项目实测、文献反推和通用参考值",
+    ):
+        assert phrase in guidance
+
+
 def test_skill_routes_pass_results_to_draft_only_and_requires_taxonomy_search():
     skill_text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
     platform_ops = (SKILL / "references/platform-operations.md").read_text(encoding="utf-8")
@@ -218,6 +285,18 @@ def test_platform_operations_have_explicit_checkpoints_and_blacklist():
     assert "不得提交审核" in platform_ops
     assert "不得使用非分配审核员账号" in platform_ops
     assert "不得在真实平台使用创建函数探测字段" in platform_ops
+
+
+def test_linked_rejection_scope_and_partial_failure_handling():
+    operations = (SKILL / "references/platform-operations.md").read_text(encoding="utf-8")
+    linked = operations.split("### 模型与关联数据一并退回", 1)[1].split("\n## ", 1)[0]
+    for phrase in (
+        "只授权退回模型时，仅处理模型本身", "按评审 ID 去重", "提交修订",
+        "已发布版本", "不能沿共用关系扩大退回范围", "管理员退回原文",
+        "部分失败或请求超时时先读回", "不重发整批", "分开记录评审是否驳回、数据是否解锁",
+        "不为解锁追加退回", "解锁状态未核实",
+    ):
+        assert phrase in linked
 
 
 def test_platform_read_entry_uses_admin_until_draft_writeback():

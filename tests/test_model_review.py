@@ -453,6 +453,46 @@ def test_agent_model_blocker_needs_consistent_execution_to_propagate_process_imp
     assert any(f['severity'] == 'blocking' and f['source'].startswith('agent-review') for f in result['findings']) is supported
 
 
+@pytest.mark.parametrize("code, step, evidence, judgment, action, verdict, conclusion", [
+    ("M04", 0, "泵车以台时计，连接到含燃料与排放的泵送服务。", "计入的是使用服务，未重复购车。", "", "pass", "通过"),
+    ("M04", 2, "供应过程已包含作业柴油，使用方又为同一作业计入同量柴油。", "重复计算作业油耗，改变总投入。", "扣除重复的柴油。", "fail", "不通过"),
+    ("M04", 2, "列有泵车服务需求，供应范围未知。", "无法判断作业柴油是否已覆盖。", "核实供应边界。", "cannot_judge", "需人工确认"),
+    ("M06", 1, "两台泵各初装一件滤芯，维护合同包含每台各换一次。", "两件替换滤芯已由服务承担。", "", "pass", "通过"),
+    ("M06", 1, "两台泵各初装一件滤芯，范围内各换一次，清单仅含初装且无其他供应。", "少计两件替换滤芯的生产负荷。", "保留初装，维护期另计两件。", "fail", "不通过"),
+    ("M06", 1, "给出了使用期，未查明更换频次和维护范围。", "仅凭寿命无法判断有无漏计。", "核对更换计划。", "cannot_judge", "需人工确认"),
+])
+def test_service_and_replacement_judgments_keep_their_evidence_and_severity(
+    tmp_path, code, step, evidence, judgment, action, verdict, conclusion,
+):
+    # Exercise signed-off semantic decisions, not keyword detection in the raw inventory.
+    raw = model_raw()
+    raw['lifeCycleModelDataSet']['lifeCycleModelInformation']['dataSetInformation']['common:generalComment'] = evidence
+    store, target = case(tmp_path, raw)
+    path = target / 'agent-review/agent-findings.json'
+    agent = json.loads(path.read_text())
+    row = next(r for r in agent['execution']['tiangong']['rows'] if r['code'] == code)
+    rule = load_rule_catalog('model')[row['rule_id']]
+    assert rule['rule_type'] == 'judgment'
+    card = rule['execution']
+    if code == 'M04':
+        assert '使用服务' in card['steps'][0] and '供应范围' in card['steps'][2]
+    else:
+        assert '初装' in card['steps'][1] and '已由服务覆盖' in card['exception']
+    row['verdict'] = verdict
+    obj = row['objects'][0]
+    obj['steps'][step] = verdict
+    obj.update(fact=evidence, judgment=judgment, action=action)
+    review = next(r for r in agent['rule_reviews'] if r['rule_id'] == row['rule_id'])
+    review.update(verdict=verdict, evidence=evidence, judgment=judgment, suggestion=action,
+                  severity={'pass': '', 'fail': 'blocking', 'cannot_judge': 'manual_review'}[verdict])
+    write(path, agent)
+    result = report(tmp_path, store, target)
+    assert result['conclusion'] == conclusion
+    assert [f['severity'] for f in result['findings'] if f['rule_id'] == row['rule_id']] == (
+        [] if verdict == 'pass' else [review['severity']]
+    )
+
+
 def test_multiple_key_nodes_without_any_connection_is_incomplete_structure(tmp_path):
     nodes = two_nodes(); nodes[0].pop('connections')
     store, target = case(tmp_path, model_raw(nodes))
@@ -544,7 +584,7 @@ def test_verified_structure_blockers_remain_in_platform_opinions(tmp_path):
     result = report(tmp_path, store, target)
     opinion = (target / 'reports/semantic-review.md').read_text().split('## 平台退回意见', 1)[1]
     assert result['conclusion'] == '不通过'
-    assert '【需修改】' in opinion
+    assert '请修改\n①' in opinion
     assert '实例ID重复' in opinion
     blocker = next(f for f in result['findings'] if '实例ID重复' in f['evidence'])
     assert blocker['platform_actionable'] is True

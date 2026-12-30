@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+from itertools import groupby
+from operator import itemgetter
 from typing import Any
 
 LABELS = {
@@ -12,10 +14,10 @@ LABELS = {
 
 CIRCLED_NUMBERS = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
 PLATFORM_LABELS = {
-    "blocking": "【需修改】",
-    "input_gap": "【需补充】",
-    "manual_review": "【需确认】",
-    "advisory": "【建议优化】",
+    "blocking": "请修改",
+    "input_gap": "请补充",
+    "manual_review": "请确认",
+    "advisory": "建议优化",
 }
 MAX_PLATFORM_OPINION_LENGTH = 1000
 
@@ -52,7 +54,8 @@ def _fallback_opinion(item: dict[str, Any]) -> str:
         value = str(item.get(key) or "").strip()
         if value:
             sentences.append(value if value[-1] in "。！？.!?" else value + "。")
-    return str(item.get("location") or "审核发现").strip() + "：" + " ".join(sentences)
+    text = str(item.get("location") or "审核发现").strip() + "：" + " ".join(sentences)
+    return " ".join(text.splitlines())
 
 
 def _platform_items(result: dict[str, Any]) -> list[tuple[str, str]]:
@@ -69,6 +72,11 @@ def _platform_items(result: dict[str, Any]) -> list[tuple[str, str]]:
     authored = result.get("platform_opinions", [])
     if not isinstance(authored, list):
         raise ValueError("platform_opinions must be a list")
+    # Older versioned reports always stored a list and must reproduce their
+    # original fallback text. Direct callers can supply an explicit empty list.
+    has_selection = result.get(
+        "platform_opinions_present", "schema_version" not in result and "platform_opinions" in result
+    )
     covered = set()
     items = []
     for opinion in authored:
@@ -81,7 +89,14 @@ def _platform_items(result: dict[str, Any]) -> list[tuple[str, str]]:
         text = text.strip()
         if text[0] in CIRCLED_NUMBERS or re.match(r"^[0-9]+\.(?![0-9])", text):
             raise ValueError("platform opinion text must not include a leading number")
-        if any(tag in text for tag in PLATFORM_LABELS.values()):
+        if len(text.splitlines()) != 1:
+            raise ValueError("platform opinion text must occupy a single line")
+        # A heading or legacy tag would compete with the verified severity.
+        # Ordinary requests such as 请确认单位 remain valid in every group.
+        if re.search(r"【(?:[需请](?:修改|补充|确认)|建议优化)】", text) or any(
+            text == title or re.match(rf"^{title}\s*[{CIRCLED_NUMBERS}]", text)
+            for title in PLATFORM_LABELS.values()
+        ):
             raise ValueError("platform opinion text must not include a public severity tag")
         refs = opinion.get("finding_refs")
         if not isinstance(refs, list) or not refs:
@@ -104,7 +119,7 @@ def _platform_items(result: dict[str, Any]) -> list[tuple[str, str]]:
             continue
         severity = finding["severity"]
         if severity != "blocking":
-            if not _has_actionable_content(finding):
+            if has_selection or not _has_actionable_content(finding):
                 continue
             if severity != "advisory" and finding.get("platform_actionable") is not True:
                 continue
@@ -127,13 +142,15 @@ def render_platform_return_opinion(result: dict[str, Any]) -> str:
     if not actionable:
         lines.append("无")
     else:
-        for index, (severity, text) in enumerate(actionable, 1):
-            lines.append(f"{_platform_number(index)}{PLATFORM_LABELS[severity]}{text}")
+        for severity, group in groupby(actionable, key=itemgetter(0)):
+            lines.append(PLATFORM_LABELS[severity])
+            for index, (_, text) in enumerate(group, 1):
+                lines.append(f"{_platform_number(index)}{text}")
             lines.append("")
     rendered = "\n".join(lines).rstrip() + "\n"
     if len(rendered) > MAX_PLATFORM_OPINION_LENGTH:
         raise PlatformOpinionTooLong(
-            f"平台退回意见不得超过 {MAX_PLATFORM_OPINION_LENGTH} 字（含标题、编号、标识和换行）；"
+            f"平台退回意见不得超过 {MAX_PLATFORM_OPINION_LENGTH} 字（含标题、组标题、编号和换行）。"
             "请合并同根问题并精简文字，保留全部已验证阻断问题。"
         )
     return rendered

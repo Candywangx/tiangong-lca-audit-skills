@@ -287,6 +287,7 @@ def semantic_review(
         "rules_used": rules_used,
         "findings": findings,
         "platform_opinions": context["platform_opinions"],
+        "platform_opinions_present": context["platform_opinions_present"],
         "report_note": (
             "本报告由 semantic-review 阶段根据 Skill references、rules、程序预检、"
             "Agent 规则复核（agent-review/agent-findings.json）、source 文档抽取文本、"
@@ -460,7 +461,8 @@ def build_semantic_context(
     agent_review = _read_optional_json(agent_review_path, default=None)
     opinions_path = case_root / PLATFORM_OPINIONS_RELATIVE_PATH
     platform_opinions = []
-    if opinions_path.exists():
+    platform_opinions_present = opinions_path.exists()
+    if platform_opinions_present:
         payload = json.loads(opinions_path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
             raise ValueError(f"{PLATFORM_OPINIONS_RELATIVE_PATH} requires an items list")
@@ -488,6 +490,7 @@ def build_semantic_context(
         "agent_review": agent_review,
         "agent_review_present": agent_review_path.exists(),
         "platform_opinions": platform_opinions,
+        "platform_opinions_present": platform_opinions_present,
         "model_evidence": _read_model_evidence(case_root),
         "references": _read_reference_bundle(root, dataset_type),
         "rules": _read_rule_bundle(root, dataset_type),

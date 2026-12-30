@@ -2,6 +2,8 @@ import json
 from pathlib import Path
 import zipfile
 
+from tiangong_audit.report.markdown import PLATFORM_LABELS
+
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skill/tiangong-lca-audit"
 
@@ -54,13 +56,13 @@ def test_approval_report_instructions_require_chinese_scope_and_current_date():
 def test_audit_result_template_has_copy_ready_platform_feedback():
     text = (SKILL / "assets/audit-result-template.md").read_text(encoding="utf-8")
     assert "## 平台退回意见" in text
-    assert "①【{标识}】{位置}" in text
+    assert "\n{组标题}\n①{位置}" in text
 
 
 def test_output_contract_defines_copy_ready_platform_feedback():
     text = (SKILL / "references/output-contract.md").read_text(encoding="utf-8")
     assert "可直接复制到天工平台" in text
-    assert "使用 `①②③……` 连续编号" in text
+    assert "每组使用 `①②③……` 连续编号" in text
     assert "位置 + 可见证据 + 问题判断 + 明确修改建议" in text
 
 
@@ -93,10 +95,10 @@ def test_projected_api_fixtures_are_valid_json():
 
 def test_output_contract_requires_visible_severity_and_readable_opinions():
     text = (SKILL / "references/output-contract.md").read_text(encoding="utf-8")
-    for severity, label in (("blocking", "需修改"), ("input_gap", "需补充"),
-                            ("manual_review", "需确认"), ("advisory", "建议优化")):
-        assert f"`{severity}` | 【{label}】" in text
-    assert "不能根据“补充”“确认”“建议”等动词" in text
-    assert "编号和排序不能代替标识" in text
+    for severity, label in PLATFORM_LABELS.items():
+        assert f"`{severity}` | {label} |" in text
+        assert f"\n{label}\n①" in text
+    assert "按已核定的严重程度分组" in text
+    assert "不根据“补充”“确认”等动词推断" in text
     assert "两到三句" in text
     assert "不得把工具读取失败" in text

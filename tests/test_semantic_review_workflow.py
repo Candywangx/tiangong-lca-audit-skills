@@ -12,6 +12,7 @@ from tiangong_audit.contracts.rule_catalog import DEFAULT_RULES_DIR
 from tiangong_audit.workflows import semantic_review
 from tiangong_audit.workflows.semantic_review import MAX_CONTEXT_TEXT_CHARS
 from tiangong_audit.workflows.semantic_review import _source_conflict_severity
+from tiangong_audit.workflows.semantic_review import build_platform_result
 from tiangong_audit.workflows.model_review import dataset_snapshot_sha256
 from tiangong_audit.workflows.title_duplicate import check_title_duplicates
 
@@ -35,8 +36,12 @@ def test_authored_platform_opinions_round_trip_without_changing_audit_findings(t
         "evidence": "来源第 3 页为 kg，录入单位为 t。", "judgment": "单位不符。",
         "suggestion": "请修正单位。", "evidence_refs": ["sources/source-001/extracted.md:p3"],
     }
-    rule_id = required_rule_ids("process")[0]
-    _write_agent_findings(case_root, overrides={rule_id: issue})
+    rule_id, optional_id = required_rule_ids("process")[:2]
+    _write_agent_findings(case_root, overrides={rule_id: issue, optional_id: {
+        **issue, "severity": "advisory", "location": "过程 → 一般性说明",
+        "evidence": "说明使用英文缩写。", "judgment": "缩写含义不够清晰。",
+        "suggestion": "建议首次出现时写全称。",
+    }})
     _write_json(case_root / "precheck/precheck.json", {
         "dataset_type": "process", "findings": [{"rule_id": "process.units", **issue}],
     })
@@ -64,10 +69,41 @@ def test_authored_platform_opinions_round_trip_without_changing_audit_findings(t
     assert result["conclusion"] == baseline["conclusion"] == "不通过"
     assert semantic["findings"] == baseline_result["findings"]
     assert semantic["platform_opinions"] == context["platform_opinions"] == authored
-    expected = "## 平台退回意见\n\n①【需修改】" + authored[0]["text"] + "\n"
+    assert semantic["platform_opinions_present"] is context["platform_opinions_present"] is True
+    expected = "## 平台退回意见\n\n请修改\n①" + authored[0]["text"] + "\n"
     assert markdown.endswith(expected)
     assert platform["auditor_notes"] == expected
     assert "sources" not in expected
+    del semantic["platform_opinions_present"]
+    replayed = build_platform_result(semantic)["auditor_notes"]
+    assert authored[0]["text"] in replayed
+    assert "建议首次出现时写全称" in replayed
+
+
+def test_empty_selection_suppresses_optional_notes_but_preserves_findings_and_legacy_replay(tmp_path):
+    _write_skill_contract_files(tmp_path)
+    store, case_root = _create_clean_process_case(tmp_path)
+    _write_agent_findings(case_root, overrides={required_rule_ids("process")[0]: {
+        "verdict": "fail", "severity": "advisory", "location": "过程 → 一般性说明",
+        "evidence": "说明使用英文缩写。", "judgment": "缩写含义不够清晰。",
+        "suggestion": "建议首次出现时写全称。", "evidence_refs": ["snapshots/dataset.raw.json"],
+    }})
+    semantic_review("review-1", root=tmp_path, batch_id="b-1", case_store=store)
+    baseline = json.loads((case_root / "reports/semantic-review.json").read_text())
+    original = json.loads((case_root / "reports/audit-result.platform.json").read_text())
+    assert baseline["platform_opinions_present"] is False
+    assert "建议首次出现时写全称" in original["auditor_notes"]
+
+    _write_json(case_root / "agent-review/platform-opinions.json", {"items": []})
+    semantic_review("review-1", root=tmp_path, batch_id="b-1", case_store=store)
+    selected = json.loads((case_root / "reports/semantic-review.json").read_text())
+    platform = json.loads((case_root / "reports/audit-result.platform.json").read_text())
+    assert selected["platform_opinions_present"] is True
+    assert selected["findings"] == baseline["findings"]
+    assert platform["findings"] == original["findings"]
+    assert platform["auditor_notes"] == "## 平台退回意见\n\n无\n"
+    del selected["platform_opinions_present"]
+    assert build_platform_result(selected)["auditor_notes"] == original["auditor_notes"]
 
 
 def test_explicit_input_gap_is_preserved_and_blank_cannot_judge_is_not_promoted(tmp_path):
@@ -94,8 +130,8 @@ def test_explicit_input_gap_is_preserved_and_blank_cannot_judge_is_not_promoted(
     assert findings[ids[0]]["severity"] == "input_gap"
     assert findings[ids[1]]["severity"] == "manual_review"
     opinion = (case_root / "reports/semantic-review.md").read_text().split("## 平台退回意见", 1)[1]
-    assert "①【需补充】" in opinion
-    assert "【需确认】" not in opinion
+    assert "请补充\n①" in opinion
+    assert "请确认" not in opinion.splitlines()
 
 
 @pytest.mark.parametrize("payload", [None, [], {}, {"items": "invalid"}, {"items": [{
@@ -238,7 +274,7 @@ def test_agent_authored_source_issue_is_not_confused_with_a_tool_limitation(tmp_
     _write_json(case_root / "agent-review/platform-opinions.json", {"items": authored})
     semantic_review("review-1", root=tmp_path, batch_id="b-1", case_store=store)
     platform = json.loads((case_root / "reports/audit-result.platform.json").read_text())
-    assert platform["auditor_notes"].endswith("①【建议优化】" + authored[0]["text"] + "\n")
+    assert platform["auditor_notes"].endswith("建议优化\n①" + authored[0]["text"] + "\n")
 
 
 @pytest.mark.parametrize("override_source", [False, True])
